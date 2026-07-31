@@ -671,14 +671,20 @@ async function handleForwardedEvent(
       const interactionId = interaction.id as string;
       const interactionToken = interaction.token as string;
 
-      // Parse the selected option from custom_id
+      // Discord's Chat SDK encodes a button as `<action id>\n<value>`.
+      // Our action id already contains the question and selected value, so
+      // discard the SDK-appended value before parsing it. Without this,
+      // "approve" arrived as "approve\napprove" and was treated as a reject.
+      const actionId = customId?.split('\n', 1)[0];
+
+      // Parse the selected option from the action id.
       let questionId: string | undefined;
       let tail: string | undefined;
-      if (customId?.startsWith('ncq:')) {
-        const colonIdx = customId.indexOf(':', 4); // after "ncq:"
+      if (actionId?.startsWith('ncq:')) {
+        const colonIdx = actionId.indexOf(':', 4); // after "ncq:"
         if (colonIdx !== -1) {
-          questionId = customId.slice(4, colonIdx);
-          tail = customId.slice(colonIdx + 1);
+          questionId = actionId.slice(4, colonIdx);
+          tail = actionId.slice(colonIdx + 1);
         }
       }
 
