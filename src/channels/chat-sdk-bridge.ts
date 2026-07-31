@@ -447,9 +447,20 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
               // long values (e.g. ISO datetimes, URLs) push the JSON payload
               // well past that. The onAction handlers resolve the index back
               // to the real value via getAskQuestionRender(questionId).
-              options.map((opt, idx) =>
-                Button({ id: `ncq:${questionId}:${idx}`, label: opt.label, value: String(idx), style: opt.style }),
-              ),
+              options.map((opt, idx) => {
+                // Approval decisions are security-sensitive and their values
+                // are short fixed strings. Encode them directly so a Discord
+                // click never depends on a later index-to-option lookup.
+                // Generic questions retain compact index encoding for
+                // Telegram's callback-data limit.
+                const actionValue = questionId.startsWith('appr-') ? opt.value : String(idx);
+                return Button({
+                  id: `ncq:${questionId}:${actionValue}`,
+                  label: opt.label,
+                  value: actionValue,
+                  style: opt.style,
+                });
+              }),
             ),
           ],
         });
