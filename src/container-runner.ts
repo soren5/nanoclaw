@@ -3,7 +3,7 @@
  * Spawns agent containers with session folder + agent group folder mounts.
  * The container runs the v2 agent-runner which polls the session DB.
  */
-import { ChildProcess, exec, spawn } from 'child_process';
+import { ChildProcess, exec, execFile, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
@@ -548,6 +548,7 @@ async function buildContainerArgs(
 }
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 /** Build a per-agent-group Docker image with custom packages. */
 export async function buildAgentGroupImage(agentGroupId: string): Promise<void> {
@@ -611,8 +612,11 @@ export async function buildAgentGroupImage(agentGroupId: string): Promise<void> 
     // the build (can take minutes) instead of blocking on execSync. exec buffers
     // stdout/stderr (matching the old stdio: 'pipe') and rejects on a non-zero
     // exit, so error propagation is unchanged.
-    await execAsync(`${CONTAINER_RUNTIME_BIN} build -t ${imageTag} -f ${tmpDockerfile} .`, {
-      cwd: DATA_DIR,
+    await execFileAsync(CONTAINER_RUNTIME_BIN, ['build', '-t', imageTag, '-f', tmpDockerfile, '.'], {
+      // Docker needs the project root as its build context. Running from
+      // DATA_DIR makes the generated `.` context omit the repository (and
+      // can fail outright when the service has a different working dir).
+      cwd: path.dirname(DATA_DIR),
       timeout: 900_000,
     });
   } finally {
