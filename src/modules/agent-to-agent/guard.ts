@@ -36,13 +36,21 @@ export const agentsCreate = defineGuardedAction({
   // Bind a create_agent grant to the name that was approved.
   grantCoversRequest: (grant, input) => {
     try {
-      return (JSON.parse(grant.payload) as { name?: string }).name === input.payload.name;
+      const approved = JSON.parse(grant.payload) as { name?: string; provider?: string | null; model?: string | null };
+      return (
+        approved.name === input.payload.name &&
+        (approved.provider ?? null) === (input.payload.provider ?? null) &&
+        (approved.model ?? null) === (input.payload.model ?? null)
+      );
     } catch {
       return false;
     }
   },
   decide: (input) => {
     if (input.actor.kind !== 'agent') return DENY('create_agent is a container-originated action.');
+    if (input.payload.provider === 'openai-compatible') {
+      return HOLD('local-model agent creation requires explicit admin approval');
+    }
     const cliScope = getContainerConfig(input.actor.agentGroupId)?.cli_scope ?? 'group';
     if (cliScope === 'global') {
       // Trusted owner agent group — an approval tap on every sub-agent spawn

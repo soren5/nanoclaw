@@ -18,7 +18,7 @@ import path from 'path';
 
 import { GROUPS_DIR } from '../../config.js';
 import { createAgentGroup, getAgentGroup, getAgentGroupByFolder } from '../../db/agent-groups.js';
-import { getContainerConfig } from '../../db/container-configs.js';
+import { getContainerConfig, updateContainerConfigScalars } from '../../db/container-configs.js';
 import { getSession } from '../../db/sessions.js';
 import { wakeContainer } from '../../container-runner.js';
 import { initGroupFilesystem } from '../../group-init.js';
@@ -28,6 +28,26 @@ import type { AgentGroup, Session } from '../../types.js';
 import { requestApproval } from '../approvals/index.js';
 import { createDestination, getDestinationByName, normalizeName } from './db/agent-destinations.js';
 import { writeDestinations } from './write-destinations.js';
+
+const LOCAL_MODELS = new Set(['google/gemma-4-12b-qat', 'qwen/qwen3.6-27b']);
+
+interface CreateAgentRequest {
+  name: string;
+  instructions: string | null;
+  provider: 'openai-compatible' | null;
+  model: string | null;
+}
+
+function parseCreateAgentRequest(content: Record<string, unknown>): CreateAgentRequest | null {
+  const name = typeof content.name === 'string' ? content.name : '';
+  const instructions = typeof content.instructions === 'string' ? content.instructions : null;
+  const provider = content.provider === 'openai-compatible' ? 'openai-compatible' : null;
+  const model = typeof content.model === 'string' ? content.model : null;
+  if (!name) return null;
+  if (content.provider != null && !provider) return null;
+  if ((provider && (!model || !LOCAL_MODELS.has(model))) || (!provider && model)) return null;
+  return { name, instructions, provider, model };
+}
 
 function notifyAgent(session: Session, text: string): void {
   writeSessionMessage(session.agent_group_id, session.id, {
@@ -47,14 +67,20 @@ function notifyAgent(session: Session, text: string): void {
 
 /** Guard precheck: malformed requests are answered without ever creating a hold. */
 export function validateCreateAgent(content: Record<string, unknown>, session: Session): boolean {
-  const name = typeof content.name === 'string' ? content.name : '';
-  if (!name) {
-    notifyAgent(session, 'create_agent failed: name is required.');
+  const request = parseCreateAgentRequest(content);
+  if (!request) {
+    notifyAgent(
+      session,
+      'create_agent failed: provide a name; local agents require provider=openai-compatible and an approved model.',
+    );
     return false;
   }
   if (!getAgentGroup(session.agent_group_id)) {
     notifyAgent(session, 'create_agent failed: source agent group not found.');
-    log.warn('create_agent failed: missing source group', { sessionAgentGroup: session.agent_group_id, name });
+    log.warn('create_agent failed: missing source group', {
+      sessionAgentGroup: session.agent_group_id,
+      name: request.name,
+    });
     return false;
   }
   return true;
@@ -62,8 +88,8 @@ export function validateCreateAgent(content: Record<string, unknown>, session: S
 
 /** Guard hold: card the requesting group's admin chain. */
 export async function requestCreateAgentHold(content: Record<string, unknown>, session: Session): Promise<void> {
-  const name = typeof content.name === 'string' ? content.name : '';
-  const instructions = typeof content.instructions === 'string' ? content.instructions : null;
+  const request = parseCreateAgentRequest(content);
+  if (!request) return;
   const sourceGroup = getAgentGroup(session.agent_group_id);
   if (!sourceGroup) return;
 
@@ -71,20 +97,19 @@ export async function requestCreateAgentHold(content: Record<string, unknown>, s
     session,
     agentName: sourceGroup.name,
     action: 'create_agent',
-    payload: { name, instructions },
-    title: `Create agent: ${name}`,
-    question: `Agent "${sourceGroup.name}" wants to create a new sub-agent "${name}" (a new agent group with its own workspace and container). Approve?`,
+    payload: { ...request },
+    title: `Create agent: ${request.name}`,
+    question: `Agent "${sourceGroup.name}" wants to create "${request.name}"${request.provider ? ` using local model ${request.model}` : ''}. Approve?`,
   });
 }
 
 /** Guard allow body: performs the creation (fresh global-scope call or approved replay). */
 export async function createAgent(content: Record<string, unknown>, session: Session): Promise<void> {
-  const name = typeof content.name === 'string' ? content.name : '';
-  const instructions = typeof content.instructions === 'string' ? content.instructions : null;
+  const request = parseCreateAgentRequest(content);
   const sourceGroup = getAgentGroup(session.agent_group_id);
-  if (!name || !sourceGroup) return; // precheck already answered the requester
+  if (!request || !sourceGroup) return; // precheck already answered the requester
 
-  await performCreateAgent(name, instructions, session, sourceGroup, (text) => notifyAgent(session, text));
+  await performCreateAgent(request, session, sourceGroup, (text) => notifyAgent(session, text));
 }
 
 /**
@@ -96,17 +121,16 @@ export async function createAgent(content: Record<string, unknown>, session: Ses
  * otherwise barred from.
  */
 async function performCreateAgent(
-  name: string,
-  instructions: string | null,
+  request: CreateAgentRequest,
   session: Session,
   sourceGroup: AgentGroup,
   notify: (text: string) => void,
 ): Promise<void> {
-  const localName = normalizeName(name);
+  const localName = normalizeName(request.name);
 
   // Collision in the creator's destination namespace
   if (getDestinationByName(sourceGroup.id, localName)) {
-    notify(`Cannot create agent "${name}": you already have a destination named "${localName}".`);
+    notify(`Cannot create agent "${request.name}": you already have a destination named "${localName}".`);
     return;
   }
 
@@ -122,7 +146,7 @@ async function performCreateAgent(
   const resolvedPath = path.resolve(groupPath);
   const resolvedGroupsDir = path.resolve(GROUPS_DIR);
   if (!resolvedPath.startsWith(resolvedGroupsDir + path.sep)) {
-    notify(`Cannot create agent "${name}": invalid folder path.`);
+    notify(`Cannot create agent "${request.name}": invalid folder path.`);
     log.error('create_agent path traversal attempt', { folder, resolvedPath });
     return;
   }
@@ -132,7 +156,7 @@ async function performCreateAgent(
 
   const newGroup: AgentGroup = {
     id: agentGroupId,
-    name,
+    name: request.name,
     folder,
     agent_provider: null,
     created_at: now,
@@ -146,7 +170,10 @@ async function performCreateAgent(
   // operator can still flip a child later with `ncl groups config update
   // --provider`.
   const parentProvider = getContainerConfig(sourceGroup.id)?.provider ?? 'claude';
-  initGroupFilesystem(newGroup, { instructions: instructions ?? undefined, provider: parentProvider });
+  const provider = request.provider ?? parentProvider;
+  initGroupFilesystem(newGroup, { instructions: request.instructions ?? undefined, provider });
+  if (request.provider && request.model)
+    updateContainerConfigScalars(agentGroupId, { model: request.model, cli_scope: 'disabled' });
 
   // Insert bidirectional destination rows (= ACL grants).
   // Creator refers to child by the name it chose; child refers to creator as "parent".
@@ -180,5 +207,12 @@ async function performCreateAgent(
   writeDestinations(session.agent_group_id, session.id);
 
   notify(`Agent "${localName}" created. You can now message it with send_message({ to: "${localName}", ... }).`);
-  log.info('Agent group created', { agentGroupId, name, localName, folder, parent: sourceGroup.id });
+  log.info('Agent group created', {
+    agentGroupId,
+    name: request.name,
+    localName,
+    folder,
+    provider,
+    parent: sourceGroup.id,
+  });
 }

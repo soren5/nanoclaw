@@ -4,3 +4,4 @@
 
 import './claude.js';
 import './codex.js';
+import './openai-compatible.js';

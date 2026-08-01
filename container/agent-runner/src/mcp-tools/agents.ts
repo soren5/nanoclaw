@@ -41,6 +41,12 @@ export const createAgent: McpToolDefinition = {
       properties: {
         name: { type: 'string', description: 'Human-readable name (also becomes your destination name for this agent)' },
         instructions: { type: 'string', description: 'CLAUDE.md content for the new agent (personality, role, instructions)' },
+        provider: { type: 'string', enum: ['openai-compatible'], description: 'Optional owner-approved local model provider' },
+        model: {
+          type: 'string',
+          enum: ['google/gemma-4-12b-qat', 'qwen/qwen3.6-27b'],
+          description: 'Approved LM Studio model; required when provider is openai-compatible',
+        },
       },
       required: ['name'],
     },
@@ -58,6 +64,8 @@ export const createAgent: McpToolDefinition = {
         requestId,
         name,
         instructions: (args.instructions as string) || null,
+        provider: (args.provider as string) || null,
+        model: (args.model as string) || null,
       }),
     });
 
