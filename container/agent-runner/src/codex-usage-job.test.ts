@@ -66,7 +66,10 @@ describe('Codex usage job routines', () => {
       calls += 1;
       return {
         exit_code: 0,
-        stdout: JSON.stringify({ tokens: { input: calls === 1 ? 100 : 125, output: calls === 1 ? 40 : 44 } }),
+        stdout: JSON.stringify({
+          summary: { lifetimeTokens: calls === 1 ? 1000 : 1125 },
+          dailyUsageBuckets: [{ startDate: '2026-08-01', tokens: calls === 1 ? 400 : 425 }],
+        }),
         stderr: '',
       };
     });
@@ -76,7 +79,10 @@ describe('Codex usage job routines', () => {
     expect(fs.existsSync(job!.prePath)).toBe(true);
 
     const delta = await finishCodexUsageJob(job);
-    expect(delta?.deltas).toEqual({ 'tokens.input': 25, 'tokens.output': 4 });
+    expect(delta?.deltas).toMatchObject({
+      'summary.lifetimeTokens': 125,
+      'dailyUsageBuckets[0].tokens': 25,
+    });
     expect(fs.existsSync(delta!.post_path)).toBe(true);
     expect(fs.existsSync(path.join(tmp, '.nanoclaw/codex-usage', `${delta!.job_id}-delta.json`))).toBe(true);
 
@@ -88,7 +94,8 @@ describe('Codex usage job routines', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].channel_type).toBe('discord');
     expect(rows[0].platform_id).toBe('discord-channel');
-    expect(JSON.parse(rows[0].content).text).toContain('tokens.input: 25');
+    expect(JSON.parse(rows[0].content).text).toContain('summary.lifetimeTokens: 125');
+    expect(JSON.parse(rows[0].content).text).not.toContain('dailyUsageBuckets');
   });
 
   it('reads usage through the Codex app-server JSONL protocol', async () => {
@@ -140,7 +147,23 @@ rl.on('line', (line) => {
     delete process.env.FAKE_CODEX_USAGE_COUNTER;
   });
 
-  it('formats unavailable usage when app-server output has no comparable numeric JSON', () => {
+  it('formats only the lifetime token delta', () => {
+    const text = formatUsageDelta({
+      job_id: 'job-1',
+      pre_path: '/pre.json',
+      post_path: '/post.json',
+      command: ['nanoclaw-codex-app-server'],
+      deltas: {
+        'summary.lifetimeTokens': 125,
+        'dailyUsageBuckets[0].tokens': 25,
+      },
+    });
+
+    expect(text).toContain('summary.lifetimeTokens: 125');
+    expect(text).not.toContain('dailyUsageBuckets');
+  });
+
+  it('formats no measurable usage when lifetime tokens do not change', () => {
     const text = formatUsageDelta({
       job_id: 'job-1',
       pre_path: '/pre.json',
@@ -150,7 +173,7 @@ rl.on('line', (line) => {
       unavailable_reason: 'Codex app-server usage output did not contain comparable numeric JSON fields',
     });
 
-    expect(text).toContain('Usage delta unavailable');
+    expect(text).toContain('No measurable Codex token delta detected');
     expect(text).toContain('/pre.json');
     expect(text).toContain('/post.json');
   });
