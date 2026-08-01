@@ -56,6 +56,16 @@ export function isCorruptionError(msg: string): boolean {
   );
 }
 
+/**
+ * Find the Discord route that belongs to a user-facing prompt. This is kept
+ * separate from the batch's normal routing because a shared agent session can
+ * also contain task/context rows, which have no Discord destination.
+ */
+export function findDiscordRouting(messages: MessageInRow[]): RoutingContext | null {
+  const message = messages.find((candidate) => candidate.channel_type === 'discord' && candidate.platform_id);
+  return message ? extractRouting([message]) : null;
+}
+
 function log(msg: string): void {
   console.error(`[poll-loop] ${msg}`);
 }
@@ -274,10 +284,15 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
 
     const prompt = preHook.prompt;
 
+    // Usage reporting is tied to the user-facing job, not to the runner's
+    // internal messages. A batch can contain context/task rows before the
+    // Discord message that woke the agent, so preserve a Discord route from
+    // the actual prompt when one is available.
+    const usageRouting = findDiscordRouting(keep) ?? routing;
     const usageJob = await startCodexUsageJob({
       providerName: config.providerName,
       cwd: config.cwd,
-      routing,
+      routing: usageRouting,
     });
 
     const query = config.provider.query({
@@ -527,10 +542,14 @@ export async function processQuery(
           return;
         }
         const prompt = preHook.prompt;
+        // A user message pushed into an open provider session is a new job.
+        // Give it its own pre/post snapshot, but retain the Discord route from
+        // that message rather than inheriting a task/system route.
+        const usageRouting = findDiscordRouting(keep) ?? routing;
         const usageJob = await startCodexUsageJob({
           providerName,
           cwd: hookOptions?.cwd ?? '/workspace/agent',
-          routing,
+          routing: usageRouting,
         });
         log(`Pushing ${keep.length} follow-up message(s) into active query`);
         unwrappedNudged = false;
@@ -650,13 +669,9 @@ export async function processQuery(
               continue;
             }
             postHookRetryCount += 1;
-            usageJobs.push(
-              await startCodexUsageJob({
-                providerName,
-                cwd: hookOptions?.cwd ?? '/workspace/agent',
-                routing,
-              }),
-            );
+            // A deterministic retry is still part of the same user job, so
+            // do not emit a second usage report for the retry result.
+            usageJobs.push(null);
             query.push(postHook.retryPrompt ?? '<system>Please retry with a corrected final answer.</system>');
             continue;
           }

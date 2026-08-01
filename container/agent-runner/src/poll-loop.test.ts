@@ -4,7 +4,7 @@ import { initTestSessionDb, closeSessionDb, getInboundDb, getOutboundDb } from '
 import { getPendingMessages, markCompleted } from './db/messages-in.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import { formatMessages, extractRouting } from './formatter.js';
-import { isCorruptionError, processQuery } from './poll-loop.js';
+import { findDiscordRouting, isCorruptionError, processQuery } from './poll-loop.js';
 import { MockProvider } from './providers/mock.js';
 import type { AgentQuery, ProviderEvent } from './providers/types.js';
 
@@ -31,6 +31,23 @@ function insertMessage(
 }
 
 describe('formatter', () => {
+  it('selects the Discord route from a mixed batch for usage reporting', () => {
+    const routing = findDiscordRouting([
+      {
+        id: 'task-1', kind: 'task', timestamp: 0, status: 'pending', process_after: null,
+        trigger: 1, on_wake: 0, content: '{}', platform_id: null, channel_type: null, thread_id: null,
+      },
+      {
+        id: 'discord-1', kind: 'chat-sdk', timestamp: 0, status: 'pending', process_after: null,
+        trigger: 1, on_wake: 0, content: '{}', platform_id: 'discord-channel', channel_type: 'discord', thread_id: 'thread-1',
+      },
+    ]);
+
+    expect(routing).toEqual({
+      platformId: 'discord-channel', channelType: 'discord', threadId: 'thread-1', inReplyTo: 'discord-1', taskRun: false,
+    });
+  });
+
   it('should format a single chat message', () => {
     insertMessage('m1', 'chat', { sender: 'John', text: 'Hello world' });
     const messages = getPendingMessages();
