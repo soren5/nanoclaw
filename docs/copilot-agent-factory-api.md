@@ -17,5 +17,8 @@ approval never mutates access automatically.
 
 The host records enrollment plus an append-only, request-hashed audit event
 for allowed, denied, and held factory operations. Existing specialists must be
-enrolled through the host-only `enrollFactoryManagedAgent` primitive; they are
-never inferred from a name or directory.
+enrolled explicitly by the owner, never inferred from a name or directory:
+
+```sh
+ncl groups factory enroll --id <agent-group-id> --template <requirements|benchmarker|librarian>
+```

@@ -29,6 +29,7 @@ import type { AgentGroup, Session } from '../../types.js';
 export const COPILOT_FACTORY_GROUP_ID = 'ag-2368054c-2186-47cd-9ebe-4d4868176377';
 const LOCAL_MODELS = new Set(['google/gemma-4-12b-qat', 'qwen/qwen3.6-27b']);
 const ROLES = new Set(['researcher', 'reviewer', 'classifier', 'formatter']);
+const ENROLLABLE_TEMPLATES = new Set([...ROLES, 'requirements', 'benchmarker', 'librarian']);
 const MAX_PATCH_CHARS = 8_000;
 const CAPABILITIES = new Set([
   'additional_read_only_data',
@@ -129,7 +130,8 @@ export function enrollFactoryManagedAgent(
   ownerId: string | null = null,
 ): void {
   const group = getAgentGroup(agentGroupId);
-  if (!group || !ROLES.has(templateId)) throw new Error('Agent and approved template are required for enrollment');
+  if (!group || !ENROLLABLE_TEMPLATES.has(templateId))
+    throw new Error('Agent and approved factory template are required for enrollment');
   const revision = currentRevision(group);
   getDb()
     .prepare(
