@@ -96,7 +96,10 @@ ENV PATH="$PNPM_HOME:$PATH"
 # bin chmod — the agent then crashes at runtime with "native binary not
 # installed". Keep this in lockstep with package.json's `packageManager`.
 ARG PNPM_VERSION=10.33.0
-RUN corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate
+# Do not rely on Corepack's runtime shim: it may try to resolve a "latest"
+# release on first use, which makes an otherwise pinned image depend on
+# network availability. Install the exact CLI during the image build instead.
+RUN npm install --global --ignore-scripts pnpm@${PNPM_VERSION}
 
 # Global Node CLIs the agent invokes at runtime live in cli-tools.json so a
 # skill can add one with a json-merge instead of editing this Dockerfile.
@@ -105,6 +108,21 @@ RUN corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate
 COPY cli-tools.json install-cli-tools.sh /tmp/
 RUN --mount=type=cache,target=/root/.cache/pnpm \
     sh /tmp/install-cli-tools.sh /tmp/cli-tools.json
+
+# `@openai/codex` is a required, pinned global CLI. Expose the global bin
+# directory explicitly: depending on the Corepack/pnpm image state, PNPM_HOME
+# alone is not sufficient to make its shim visible to the unprivileged runner.
+# Fail the image build if the expected binary was not installed.
+RUN CODEX_BIN="$(pnpm bin -g)/codex" && \
+    test -x "$CODEX_BIN" && \
+    printf '#!/bin/sh\nexec %s "$@"\n' "$CODEX_BIN" > /usr/local/bin/codex && \
+    chmod 0755 /usr/local/bin/codex
+
+# Stable, narrow test surface for the same app-server invocation NanoClaw uses
+# in production. It intentionally accepts no caller-controlled arguments.
+RUN printf '#!/bin/sh\nexec /usr/local/bin/codex --dangerously-bypass-hook-trust app-server --listen stdio://\n' \
+    > /usr/local/bin/nanoclaw-codex-app-server && \
+    chmod 0755 /usr/local/bin/nanoclaw-codex-app-server
 
 # ---- ncl CLI wrapper ----------------------------------------------------------
 # Actual script lives in the mounted source at /app/src/cli/ncl.ts.
