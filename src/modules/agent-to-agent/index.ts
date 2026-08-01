@@ -25,6 +25,8 @@ import { reenterGuardedDeliveryAction, registerDeliveryAction } from '../../deli
 import { notifyAgent, registerApprovalHandler } from '../approvals/index.js';
 import { A2A_MESSAGE_GATE_ACTION } from './agent-route.js';
 import { createAgent, requestCreateAgentHold, validateCreateAgent } from './create-agent.js';
+import { handleFactoryAction } from './factory.js';
+import { unguarded } from '../../guard/index.js';
 import { agentsCreate } from './guard.js';
 import { applyA2aMessageGate } from './message-gate.js';
 
@@ -35,5 +37,34 @@ registerDeliveryAction('create_agent', createAgent, {
   onDeny: (_content, session, reason) => notifyAgent(session, `create_agent denied: ${reason}`),
 });
 registerApprovalHandler('create_agent', reenterGuardedDeliveryAction('create_agent'));
+
+// The handler is explicitly unguarded at the delivery registry because it
+// performs its own host-side principal and ownership checks before every
+// operation; no container-provided actor is accepted.
+registerDeliveryAction(
+  'factory.list_agents',
+  handleFactoryAction,
+  unguarded('factory handler authenticates Copilot and authorizes every operation'),
+);
+registerDeliveryAction(
+  'factory.get_agent',
+  handleFactoryAction,
+  unguarded('factory handler authenticates Copilot and authorizes every operation'),
+);
+registerDeliveryAction(
+  'factory.create_local_agent',
+  handleFactoryAction,
+  unguarded('factory handler authenticates Copilot and authorizes every operation'),
+);
+registerDeliveryAction(
+  'factory.update_instructions',
+  handleFactoryAction,
+  unguarded('factory handler authenticates Copilot and authorizes every operation'),
+);
+registerDeliveryAction(
+  'factory.request_capability_change',
+  handleFactoryAction,
+  unguarded('factory handler authenticates Copilot and authorizes every operation'),
+);
 
 registerApprovalHandler(A2A_MESSAGE_GATE_ACTION, applyA2aMessageGate);
