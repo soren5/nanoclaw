@@ -134,6 +134,32 @@ agent_hooks:
       on_error: require_human_review
 ```
 
+NanoClaw also installs a default system-level archive hook by default in both phases:
+
+```yaml
+agent_hooks:
+  before_agent_call:
+    - id: nanoclaw-agent-call-archive-before
+      priority: -10000
+      runtime: builtin
+      procedure: agent_call_archive
+      on_error: continue
+  after_agent_call:
+    - id: nanoclaw-agent-call-archive-after
+      priority: -10000
+      runtime: builtin
+      procedure: agent_call_archive
+      on_error: continue
+```
+
+The default archive path is:
+
+```text
+<agent workspace>/.nanoclaw/agent-call-archive/YYYY-MM-DD.jsonl
+```
+
+Each line is a JSON object with `schema_version: "agent-call-archive.v1"`, the hook phase, call metadata, actor, request, runtime, and, for `after_agent_call`, the response. The hook fails open (`on_error: continue`) so local archival problems never block a user-facing agent response.
+
 Command hook example:
 
 ```yaml

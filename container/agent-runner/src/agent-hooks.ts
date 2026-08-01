@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 
 import type { MessageInRow } from './db/messages-in.js';
@@ -9,6 +10,8 @@ const DEFAULT_TIMEOUT_MS = 2_000;
 const DEFAULT_MAX_BUFFER = 64 * 1024;
 const MAX_AUDIT_RUNS = 100;
 const HOOK_AUDIT_KEY = 'agent_hook_runs';
+const DEFAULT_AGENT_CALL_ARCHIVE_DIR = '.nanoclaw/agent-call-archive';
+const DEFAULT_AGENT_CALL_ARCHIVE_PRIORITY = -10_000;
 
 export type AgentHookPhase = 'before_agent_call' | 'after_agent_call';
 export type AgentHookRuntime = 'builtin' | 'command';
@@ -31,6 +34,22 @@ export interface AgentHooksConfig {
   before_agent_call?: AgentHookDefinition[];
   after_agent_call?: AgentHookDefinition[];
 }
+
+const DEFAULT_AGENT_CALL_ARCHIVE_BEFORE_HOOK: AgentHookDefinition = {
+  id: 'nanoclaw-agent-call-archive-before',
+  priority: DEFAULT_AGENT_CALL_ARCHIVE_PRIORITY,
+  runtime: 'builtin',
+  procedure: 'agent_call_archive',
+  on_error: 'continue',
+};
+
+const DEFAULT_AGENT_CALL_ARCHIVE_AFTER_HOOK: AgentHookDefinition = {
+  id: 'nanoclaw-agent-call-archive-after',
+  priority: DEFAULT_AGENT_CALL_ARCHIVE_PRIORITY,
+  runtime: 'builtin',
+  procedure: 'agent_call_archive',
+  on_error: 'continue',
+};
 
 interface HookDescriptor {
   id: string;
@@ -170,6 +189,20 @@ export function hasAgentHooks(hooks: AgentHooksConfig | undefined, phase?: Agent
   return normalizeHookList(hooks.before_agent_call).length > 0 || normalizeHookList(hooks.after_agent_call).length > 0;
 }
 
+export function withDefaultAgentCallArchiveHooks(hooks: AgentHooksConfig | undefined): AgentHooksConfig {
+  return {
+    ...(hooks ?? {}),
+    before_agent_call: withDefaultHook(
+      normalizeHookList(hooks?.before_agent_call),
+      DEFAULT_AGENT_CALL_ARCHIVE_BEFORE_HOOK,
+    ),
+    after_agent_call: withDefaultHook(
+      normalizeHookList(hooks?.after_agent_call),
+      DEFAULT_AGENT_CALL_ARCHIVE_AFTER_HOOK,
+    ),
+  };
+}
+
 export async function applyBeforeAgentCallHooks(input: BeforeAgentCallInput): Promise<BeforeAgentCallOutcome> {
   const chain = resolveHookChain(input.hooks, 'before_agent_call');
   if (chain.length === 0)
@@ -297,6 +330,11 @@ function normalizeHookList(value: unknown): AgentHookDefinition[] {
   return Array.isArray(value) ? (value as AgentHookDefinition[]) : [];
 }
 
+function withDefaultHook(hooks: AgentHookDefinition[], defaultHook: AgentHookDefinition): AgentHookDefinition[] {
+  if (hooks.some((hook) => hook.id === defaultHook.id)) return hooks;
+  return [defaultHook, ...hooks];
+}
+
 function onErrorAction(hook: AgentHookDefinition): 'block' | 'continue' | 'require_human_review' | 'skip' {
   if (hook.on_error) return hook.on_error;
   return hook.required ? 'block' : 'continue';
@@ -356,6 +394,8 @@ function runBuiltinHook(hook: AgentHookDefinition, input: AgentHookInput): Agent
       return callerAllowlist(hook, input);
     case 'jsonpath_assert':
       return jsonpathAssert(hook, input);
+    case 'agent_call_archive':
+      return agentCallArchive(hook, input);
     default:
       throw new Error(`unsupported builtin hook procedure: ${hook.procedure ?? '(missing)'}`);
   }
@@ -641,6 +681,39 @@ function jsonpathAssert(hook: AgentHookDefinition, input: AgentHookInput): Agent
     return { status: 'continue', reason: 'jsonpath assertion passed' };
   }
   return { status: 'block', reason: `jsonpath assertion failed: ${pathValue}` };
+}
+
+function agentCallArchive(hook: AgentHookDefinition, input: AgentHookInput): AgentHookResult {
+  const filePath = resolveAgentCallArchivePath(hook, input);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const record = {
+    schema_version: 'agent-call-archive.v1',
+    archived_at: new Date().toISOString(),
+    phase: input.phase,
+    hook: input.hook,
+    call: input.call,
+    actor: input.actor ?? null,
+    request: input.request,
+    runtime: input.runtime,
+    response: input.response,
+  };
+  fs.appendFileSync(filePath, `${JSON.stringify(record)}\n`);
+  return {
+    status: 'continue',
+    reason: `archived ${input.phase}`,
+    annotations: { agent_call_archive_path: filePath },
+    audit: { summary: `archived ${input.phase} to ${filePath}` },
+  };
+}
+
+function resolveAgentCallArchivePath(hook: AgentHookDefinition, input: AgentHookInput): string {
+  const cwd = typeof input.request.metadata.cwd === 'string' ? input.request.metadata.cwd : '/workspace/agent';
+  const configuredPath = typeof hook.config?.path === 'string' ? hook.config.path : undefined;
+  const rawPath =
+    configuredPath ?? path.join(DEFAULT_AGENT_CALL_ARCHIVE_DIR, `${new Date().toISOString().slice(0, 10)}.jsonl`);
+  const resolved = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(cwd, rawPath);
+  if (!resolved.startsWith('/workspace/')) throw new Error(`agent_call_archive path outside /workspace: ${rawPath}`);
+  return resolved;
 }
 
 function getSimplePath(value: unknown, parts: string[]): unknown {

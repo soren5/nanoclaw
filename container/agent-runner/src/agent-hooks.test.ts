@@ -1,6 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import fs from 'node:fs';
+import path from 'node:path';
 
-import { applyAfterAgentCallHooks, applyBeforeAgentCallHooks, type AgentHooksConfig } from './agent-hooks.js';
+import {
+  applyAfterAgentCallHooks,
+  applyBeforeAgentCallHooks,
+  withDefaultAgentCallArchiveHooks,
+  type AgentHooksConfig,
+} from './agent-hooks.js';
 import { initTestSessionDb, closeSessionDb, getOutboundDb, getInboundDb } from './db/connection.js';
 import { processQuery } from './poll-loop.js';
 import type { AgentQuery, ProviderEvent } from './providers/types.js';
@@ -168,5 +175,64 @@ JSON`,
 
     expect(result.status).toBe('block');
     expect(result.reason).toContain('outcome');
+  });
+
+  it('archives agent calls and responses to a JSONL file', async () => {
+    const tmp = fs.mkdtempSync(path.join('/workspace/agent', 'agent-call-archive-'));
+    const archivePath = path.join(tmp, 'calls.jsonl');
+    const hooks: AgentHooksConfig = {
+      before_agent_call: [
+        {
+          id: 'archive-before',
+          runtime: 'builtin',
+          procedure: 'agent_call_archive',
+          config: { path: archivePath },
+        },
+      ],
+      after_agent_call: [
+        {
+          id: 'archive-after',
+          runtime: 'builtin',
+          procedure: 'agent_call_archive',
+          config: { path: archivePath },
+        },
+      ],
+    };
+
+    await applyBeforeAgentCallHooks({
+      hooks,
+      messages: [message()],
+      prompt: 'hello',
+      routing: ROUTING,
+      providerName: 'mock',
+      cwd: tmp,
+    });
+    await applyAfterAgentCallHooks({
+      hooks,
+      text: '<message to="copilot">hi</message>',
+      routing: ROUTING,
+      providerName: 'mock',
+      cwd: tmp,
+      prompt: 'hello',
+    });
+
+    const records = fs
+      .readFileSync(archivePath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(records).toHaveLength(2);
+    expect(records.map((record) => record.phase)).toEqual(['before_agent_call', 'after_agent_call']);
+    expect((records[0].request as { prompt: string }).prompt).toBe('hello');
+    expect((records[1].response as { messages: Array<{ text: string }> }).messages[0].text).toContain('hi');
+  });
+
+  it('adds default archive hooks without removing configured hooks', () => {
+    const hooks = withDefaultAgentCallArchiveHooks({
+      before_agent_call: [{ id: 'custom', runtime: 'builtin', procedure: 'schema_validate' }],
+    });
+
+    expect(hooks.before_agent_call?.map((hook) => hook.id)).toEqual(['nanoclaw-agent-call-archive-before', 'custom']);
+    expect(hooks.after_agent_call?.map((hook) => hook.id)).toEqual(['nanoclaw-agent-call-archive-after']);
   });
 });
