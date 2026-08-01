@@ -6,7 +6,7 @@
  * instead of environment variables.
  */
 import fs from 'fs';
-import type { AgentHooksConfig } from './agent-hooks.js';
+import { withDefaultAgentCallArchiveHooks, type AgentHooksConfig } from './agent-hooks.js';
 
 const CONFIG_PATH = '/workspace/agent/container.json';
 
@@ -57,8 +57,8 @@ export function loadConfig(): RunnerConfig {
 
 function readAgentHooks(raw: Record<string, unknown>): AgentHooksConfig | undefined {
   const value = raw.agentHooks ?? raw.agent_hooks;
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  return value as AgentHooksConfig;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return withDefaultAgentCallArchiveHooks(undefined);
+  return withDefaultAgentCallArchiveHooks(value as AgentHooksConfig);
 }
 
 /** Get the loaded config. Throws if loadConfig() hasn't been called. */
