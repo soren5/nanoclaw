@@ -360,11 +360,11 @@ function reportUsageDelta(routing: RoutingContext, delta: CodexUsageDelta): void
 
 export function formatUsageDelta(delta: CodexUsageDelta): string {
   const lines = [`Codex usage for job ${delta.job_id}:`];
-  const entries = Object.entries(delta.deltas).sort(([a], [b]) => a.localeCompare(b));
-  if (entries.length === 0) {
-    lines.push(`- Usage delta unavailable: ${delta.unavailable_reason ?? 'no comparable usage fields'}`);
+  const lifetimeTokensDelta = delta.deltas['summary.lifetimeTokens'];
+  if (typeof lifetimeTokensDelta === 'number' && Number.isFinite(lifetimeTokensDelta) && lifetimeTokensDelta !== 0) {
+    lines.push(`- summary.lifetimeTokens: ${formatNumber(lifetimeTokensDelta)}`);
   } else {
-    for (const [key, value] of entries) lines.push(`- ${key}: ${formatNumber(value)}`);
+    lines.push('- No measurable Codex token delta detected');
   }
   lines.push(`- pre: ${delta.pre_path}`);
   lines.push(`- post: ${delta.post_path}`);
