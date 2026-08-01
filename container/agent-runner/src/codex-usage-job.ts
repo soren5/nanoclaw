@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -9,7 +9,13 @@ import type { RoutingContext } from './formatter.js';
 
 const SNAPSHOT_TIMEOUT_MS = 10_000;
 const SNAPSHOT_MAX_BUFFER = 1024 * 1024;
-const DEFAULT_USAGE_COMMAND = ['nanoclaw-codex-app-server'] as const;
+const FALLBACK_APP_SERVER_USAGE_COMMAND = ['nanoclaw-codex-app-server'] as const;
+const USAGE_READER_ROOTS = [
+  '/workspace/extra/usage-reader',
+  '/workspace/agent/usage-reader',
+  '/workspace/usage-reader',
+  '/usage-reader',
+] as const;
 const APP_SERVER_USAGE_REQUEST_ID = 2;
 const USAGE_DIR = '.nanoclaw/codex-usage';
 
@@ -59,7 +65,7 @@ function generateId(): string {
   return `codex-usage-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-/** Test seam only. Production uses the Codex app-server command runner. */
+/** Test seam only. Production uses the usage-reader/app-server command runner. */
 export function setCodexUsageCommandRunnerForTest(runner: UsageCommandRunner | null): void {
   commandRunner = runner ?? runCodexUsageCommand;
 }
@@ -149,19 +155,130 @@ async function captureSnapshot(phase: 'pre' | 'post', jobId: string, cwd: string
 
 function getUsageCommand(): string[] {
   const configured = process.env.NANOCLAW_CODEX_USAGE_COMMAND_JSON;
-  if (!configured) return [...DEFAULT_USAGE_COMMAND];
+  const configuredUsageReader =
+    process.env.NANOCLAW_CODEX_USAGE_READER_COMMAND_JSON ?? process.env.NANOCLAW_USAGE_READER_COMMAND_JSON;
+  const parsedConfiguredUsageReader = parseCommandJson(configuredUsageReader);
+  if (parsedConfiguredUsageReader) return parsedConfiguredUsageReader;
+  const usageReaderCommand = resolveUsageReaderCommand();
+  if (usageReaderCommand) return usageReaderCommand;
+  const parsedConfigured = parseCommandJson(configured);
+  if (parsedConfigured) return parsedConfigured;
+  return [...FALLBACK_APP_SERVER_USAGE_COMMAND];
+}
+
+function parseCommandJson(value: string | undefined): string[] | undefined {
+  if (!value) return undefined;
   try {
-    const parsed = JSON.parse(configured);
-    if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((part) => typeof part === 'string')) {
-      return parsed;
-    }
+    const parsed = JSON.parse(value);
+    if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((part) => typeof part === 'string')) return parsed;
   } catch {
-    // Fall through to default. The snapshot will record the exact command used.
+    return undefined;
   }
-  return [...DEFAULT_USAGE_COMMAND];
+  return undefined;
+}
+
+function resolveUsageReaderCommand(): string[] | undefined {
+  for (const root of USAGE_READER_ROOTS) {
+    const command = commandForUsageReaderRoot(root);
+    if (command) return command;
+  }
+  return undefined;
+}
+
+function commandForUsageReaderRoot(root: string): string[] | undefined {
+  try {
+    const stat = fs.statSync(root);
+    if (stat.isFile()) return commandForExecutableOrScript(root);
+    if (!stat.isDirectory()) return undefined;
+  } catch {
+    return undefined;
+  }
+
+  const packageBin = commandFromPackageJson(root);
+  if (packageBin) return packageBin;
+
+  for (const relative of [
+    'nanoclaw-usage-reader',
+    'bin/nanoclaw-usage-reader',
+    'cli.mjs',
+    'index.mjs',
+    'dist/cli.mjs',
+    'dist/index.mjs',
+    'cli.js',
+    'index.js',
+    'dist/cli.js',
+    'dist/index.js',
+  ]) {
+    const candidate = path.join(root, relative);
+    if (fs.existsSync(candidate)) return commandForExecutableOrScript(candidate);
+  }
+  return undefined;
+}
+
+function commandFromPackageJson(root: string): string[] | undefined {
+  try {
+    const packageJson = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')) as {
+      bin?: string | Record<string, string>;
+    };
+    const bin = typeof packageJson.bin === 'string' ? packageJson.bin : packageJson.bin?.['nanoclaw-usage-reader'];
+    if (typeof bin !== 'string' || bin.length === 0) return undefined;
+    return commandForExecutableOrScript(path.join(root, bin));
+  } catch {
+    return undefined;
+  }
+}
+
+function commandForExecutableOrScript(filePath: string): string[] {
+  if (filePath.endsWith('.js') || filePath.endsWith('.mjs') || filePath.endsWith('.cjs')) return ['node', filePath];
+  return [filePath];
 }
 
 function runCodexUsageCommand(
+  command: string[],
+  cwd: string,
+): Promise<Pick<CodexUsageSnapshot, 'exit_code' | 'stdout' | 'stderr' | 'error'>> {
+  if (shouldUseAppServerProtocol(command)) return runCodexAppServerUsageCommand(command, cwd);
+  return runUsageReaderCommand(command, cwd);
+}
+
+function shouldUseAppServerProtocol(command: string[]): boolean {
+  if (process.env.NANOCLAW_CODEX_USAGE_COMMAND_MODE === 'app-server') return true;
+  const executable = path.basename(command[0] ?? '');
+  return executable === 'nanoclaw-codex-app-server' || executable === 'codex';
+}
+
+function runUsageReaderCommand(
+  command: string[],
+  cwd: string,
+): Promise<Pick<CodexUsageSnapshot, 'exit_code' | 'stdout' | 'stderr' | 'error'>> {
+  const [bin, ...args] = command;
+  touchHeartbeat();
+  return new Promise((resolve) => {
+    execFile(
+      bin,
+      args,
+      {
+        cwd,
+        timeout: SNAPSHOT_TIMEOUT_MS,
+        maxBuffer: SNAPSHOT_MAX_BUFFER,
+        env: { ...process.env, TERM: process.env.TERM === 'dumb' ? 'xterm-256color' : process.env.TERM },
+      },
+      (error, stdout, stderr) => {
+        touchHeartbeat();
+        const maybeCode =
+          error && typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : null;
+        resolve({
+          exit_code: maybeCode ?? (error ? null : 0),
+          stdout,
+          stderr,
+          error: error ? error.message : undefined,
+        });
+      },
+    );
+  });
+}
+
+function runCodexAppServerUsageCommand(
   command: string[],
   cwd: string,
 ): Promise<Pick<CodexUsageSnapshot, 'exit_code' | 'stdout' | 'stderr' | 'error'>> {
@@ -207,7 +324,7 @@ function runCodexUsageCommand(
         exit_code: null,
         stdout: '',
         stderr,
-        error: `Codex app-server usage request timed out after ${SNAPSHOT_TIMEOUT_MS}ms`,
+        error: `Codex usage request timed out after ${SNAPSHOT_TIMEOUT_MS}ms`,
       });
     }, SNAPSHOT_TIMEOUT_MS);
 
@@ -226,7 +343,7 @@ function runCodexUsageCommand(
           exit_code: code,
           stdout: '',
           stderr,
-          error: `Codex app-server exited before returning usage${code === null ? '' : ` (code ${code})`}`,
+          error: `Codex usage command exited before returning usage${code === null ? '' : ` (code ${code})`}`,
         });
       }
     });

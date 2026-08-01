@@ -20,6 +20,9 @@ beforeEach(() => {
 afterEach(() => {
   setCodexUsageCommandRunnerForTest(null);
   delete process.env.NANOCLAW_CODEX_USAGE_COMMAND_JSON;
+  delete process.env.NANOCLAW_CODEX_USAGE_COMMAND_MODE;
+  delete process.env.NANOCLAW_CODEX_USAGE_READER_COMMAND_JSON;
+  delete process.env.NANOCLAW_USAGE_READER_COMMAND_JSON;
   delete process.env.FAKE_CODEX_USAGE_COUNTER;
   closeSessionDb();
 });
@@ -38,7 +41,7 @@ function snapshot(jobId: string, numeric_values: Record<string, number>): CodexU
     phase: 'pre',
     job_id: jobId,
     captured_at: '2026-07-31T00:00:00Z',
-    command: ['nanoclaw-codex-app-server'],
+    command: ['nanoclaw-usage-reader'],
     exit_code: 0,
     stdout: '{}',
     stderr: '',
@@ -98,7 +101,36 @@ describe('Codex usage job routines', () => {
     expect(JSON.parse(rows[0].content).text).not.toContain('dailyUsageBuckets');
   });
 
-  it('reads usage through the Codex app-server JSONL protocol', async () => {
+  it('reads usage through a direct usage-reader command', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-usage-reader-'));
+    const counterPath = path.join(tmp, 'counter.txt');
+    const fakeUsageReaderPath = path.join(tmp, 'fake-usage-reader.mjs');
+    fs.writeFileSync(
+      fakeUsageReaderPath,
+      `
+import fs from 'node:fs';
+const counterPath = process.env.FAKE_CODEX_USAGE_COUNTER;
+const count = counterPath && fs.existsSync(counterPath) ? Number(fs.readFileSync(counterPath, 'utf8')) : 0;
+const next = count + 1;
+if (counterPath) fs.writeFileSync(counterPath, String(next));
+console.log(JSON.stringify({
+  summary: { lifetimeTokens: next === 1 ? 1000 : 1125 },
+  dailyUsageBuckets: [{ startDate: '2026-08-01', tokens: next === 1 ? 400 : 425 }]
+}));
+`,
+    );
+    process.env.FAKE_CODEX_USAGE_COUNTER = counterPath;
+    process.env.NANOCLAW_CODEX_USAGE_READER_COMMAND_JSON = JSON.stringify([process.execPath, fakeUsageReaderPath]);
+
+    const job = await startCodexUsageJob({ providerName: 'codex', cwd: tmp, routing: DISCORD_ROUTING });
+    const delta = await finishCodexUsageJob(job);
+
+    expect(delta?.command).toEqual([process.execPath, fakeUsageReaderPath]);
+    expect(delta?.deltas['summary.lifetimeTokens']).toBe(125);
+    expect(delta?.deltas['dailyUsageBuckets[0].tokens']).toBe(25);
+  });
+
+  it('falls back to the Codex app-server JSONL protocol', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-usage-app-server-'));
     const counterPath = path.join(tmp, 'counter.txt');
     const fakeAppServerPath = path.join(tmp, 'fake-codex-app-server.mjs');
@@ -137,6 +169,7 @@ rl.on('line', (line) => {
     );
     process.env.FAKE_CODEX_USAGE_COUNTER = counterPath;
     process.env.NANOCLAW_CODEX_USAGE_COMMAND_JSON = JSON.stringify([process.execPath, fakeAppServerPath]);
+    process.env.NANOCLAW_CODEX_USAGE_COMMAND_MODE = 'app-server';
 
     const job = await startCodexUsageJob({ providerName: 'codex', cwd: tmp, routing: DISCORD_ROUTING });
     const delta = await finishCodexUsageJob(job);
@@ -152,7 +185,7 @@ rl.on('line', (line) => {
       job_id: 'job-1',
       pre_path: '/pre.json',
       post_path: '/post.json',
-      command: ['nanoclaw-codex-app-server'],
+      command: ['nanoclaw-usage-reader'],
       deltas: {
         'summary.lifetimeTokens': 125,
         'dailyUsageBuckets[0].tokens': 25,
@@ -168,7 +201,7 @@ rl.on('line', (line) => {
       job_id: 'job-1',
       pre_path: '/pre.json',
       post_path: '/post.json',
-      command: ['nanoclaw-codex-app-server'],
+      command: ['nanoclaw-usage-reader'],
       deltas: {},
       unavailable_reason: 'Codex app-server usage output did not contain comparable numeric JSON fields',
     });
