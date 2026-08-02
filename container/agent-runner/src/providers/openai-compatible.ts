@@ -1,5 +1,11 @@
 import { archiveProviderExchange } from './exchange-archive.js';
 import { registerProvider } from './provider-registry.js';
+import { callRegisteredTool, registeredTools } from '../mcp-tools/server.js';
+import '../mcp-tools/core.js';
+import '../mcp-tools/interactive.js';
+import '../mcp-tools/agents.js';
+import '../mcp-tools/factory.js';
+import '../mcp-tools/repository.js';
 import type { AgentProvider, AgentQuery, ProviderEvent, ProviderExchange, ProviderOptions, QueryInput } from './types.js';
 
 // The host injects this fixed, non-secret endpoint only for this provider.
@@ -13,7 +19,7 @@ const ALLOWED_MODELS = new Set(['google/gemma-4-12b-qat', 'qwen/qwen3.6-27b']);
 const DEFAULT_MODEL = 'google/gemma-4-12b-qat';
 const REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 
-type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string };
+type ChatMessage = { role: 'system' | 'user' | 'assistant' | 'tool'; content: string; tool_call_id?: string; tool_calls?: unknown[] };
 
 export class OpenAiCompatibleProvider implements AgentProvider {
   readonly supportsNativeSlashCommands = false;
@@ -70,15 +76,30 @@ export class OpenAiCompatibleProvider implements AgentProvider {
           const timeout = setTimeout(() => controller?.abort(), REQUEST_TIMEOUT_MS);
           try {
             yield { type: 'activity' };
+            const tools = registeredTools().map((entry) => ({ type: 'function', function: { name: entry.tool.name, description: entry.tool.description, parameters: entry.tool.inputSchema } }));
             const response = await fetch(`${BASE_URL}/chat/completions`, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ model, messages: history, stream: false }),
+              body: JSON.stringify({ model, messages: history, tools, tool_choice: 'auto', stream: false }),
               signal: controller.signal,
             });
             if (!response.ok) throw new Error(`Local model request failed: HTTP ${response.status} ${await response.text()}`);
-            const body = (await response.json()) as { choices?: Array<{ message?: { content?: unknown } }> };
-            const text = body.choices?.[0]?.message?.content;
+            const body = (await response.json()) as { choices?: Array<{ message?: { content?: unknown; tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> } }> };
+            const message = body.choices?.[0]?.message;
+            const calls = message?.tool_calls ?? [];
+            if (calls.length > 0) {
+              history.push({ role: 'assistant', content: typeof message?.content === 'string' ? message.content : '', tool_calls: calls });
+              for (const call of calls.slice(0, 8)) {
+                const name = call.function?.name ?? '';
+                let args: Record<string, unknown> = {};
+                try { args = JSON.parse(call.function?.arguments ?? '{}') as Record<string, unknown>; } catch { /* tool gets a bounded invalid-arguments response */ }
+                const result = await callRegisteredTool(name, args);
+                history.push({ role: 'tool', tool_call_id: call.id ?? name, content: result.content.map((item) => item.type === 'text' ? item.text : '').join('\n') });
+              }
+              pending.unshift('Continue using the tool results above; do not repeat completed calls.');
+              continue;
+            }
+            const text = message?.content;
             if (typeof text !== 'string') throw new Error('Local model response did not contain choices[0].message.content');
             history.push({ role: 'assistant', content: text });
             yield { type: 'result', text };
