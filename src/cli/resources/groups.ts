@@ -13,6 +13,7 @@ import {
   updateContainerConfigJson,
 } from '../../db/container-configs.js';
 import { initGroupFilesystem } from '../../group-init.js';
+import { enrollFactoryManagedAgent } from '../../modules/agent-to-agent/factory.js';
 import { createAgentFromTemplate } from '../../templates/create-agent.js';
 import { isValidTimezone } from '../../timezone.js';
 import type { AgentGroup, ContainerConfigRow } from '../../types.js';
@@ -274,6 +275,20 @@ registerResource({
         const row = getContainerConfig(id);
         if (!row) throw new Error(`No container config for group: ${id}`);
         return presentConfig(row);
+      },
+    },
+    'factory enroll': {
+      access: 'approval',
+      hostOnly: true,
+      description:
+        'Enroll an existing agent in the Copilot Agent Factory. OPERATOR-ONLY: this grants no new runtime access; it only makes an explicitly named agent visible to the narrow factory API. ' +
+        'Use --id <group-id> --template <requirements|benchmarker|librarian|researcher|reviewer|classifier|formatter>.',
+      handler: async (args) => {
+        const id = args.id as string;
+        const template = args.template as string;
+        if (!id || !template) throw new Error('--id and --template are required');
+        enrollFactoryManagedAgent(id, template);
+        return { enrolled: id, template };
       },
     },
     'config update': {
