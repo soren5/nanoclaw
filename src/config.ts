@@ -19,6 +19,9 @@ const envConfig = readEnvFile([
   'NANOCLAW_EGRESS_LOCKDOWN',
   'NANOCLAW_EGRESS_NETWORK',
   'ONECLI_GATEWAY_CONTAINER',
+  'GITHUB_APP_ID',
+  'GITHUB_APP_INSTALLATION_ID',
+  'GITHUB_APP_PRIVATE_KEY_PATH',
 ]);
 
 /**
@@ -94,6 +97,11 @@ export const EGRESS_NETWORK =
   process.env.NANOCLAW_EGRESS_NETWORK || envConfig.NANOCLAW_EGRESS_NETWORK || 'nanoclaw-egress';
 export const ONECLI_GATEWAY_CONTAINER =
   process.env.ONECLI_GATEWAY_CONTAINER || envConfig.ONECLI_GATEWAY_CONTAINER || 'onecli';
+export const GITHUB_APP_ID = process.env.GITHUB_APP_ID || envConfig.GITHUB_APP_ID || '';
+export const GITHUB_APP_INSTALLATION_ID =
+  process.env.GITHUB_APP_INSTALLATION_ID || envConfig.GITHUB_APP_INSTALLATION_ID || '';
+export const GITHUB_APP_PRIVATE_KEY_PATH =
+  process.env.GITHUB_APP_PRIVATE_KEY_PATH || envConfig.GITHUB_APP_PRIVATE_KEY_PATH || '';
 
 // Timezone for scheduled tasks, message formatting, etc.
 // Validates each candidate is a real IANA identifier before accepting.

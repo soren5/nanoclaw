@@ -9,6 +9,7 @@ import './core.js';
 import './interactive.js';
 import './agents.js';
 import './factory.js';
+import './repository.js';
 import './self-mod.js';
 import { startMcpServer } from './server.js';
 
