@@ -8,8 +8,10 @@ import { touchHeartbeat } from './db/connection.js';
 import type { RoutingContext } from './formatter.js';
 
 const SNAPSHOT_TIMEOUT_MS = 10_000;
+const HOST_USAGE_READER_BRIDGE_TIMEOUT_MS = 30_000;
 const SNAPSHOT_MAX_BUFFER = 1024 * 1024;
 const FALLBACK_APP_SERVER_USAGE_COMMAND = ['nanoclaw-codex-app-server'] as const;
+const HOST_USAGE_READER_BRIDGE_COMMAND = ['nanoclaw-host-usage-reader'] as const;
 const USAGE_READER_ROOTS = [
   '/workspace/extra/usage-reader',
   '/workspace/agent/usage-reader',
@@ -47,6 +49,7 @@ export interface CodexUsageDelta {
   post_path: string;
   command: string[];
   deltas: Record<string, number>;
+  current_values?: Record<string, number>;
   unavailable_reason?: string;
 }
 
@@ -120,6 +123,7 @@ export function calculateUsageDelta(
     post_path: postPath,
     command: post.command,
     deltas,
+    current_values: post.numeric_values,
     unavailable_reason: buildUnavailableReason(pre, post, deltas),
   };
 }
@@ -163,6 +167,7 @@ function getUsageCommand(): string[] {
   if (usageReaderCommand) return usageReaderCommand;
   const parsedConfigured = parseCommandJson(configured);
   if (parsedConfigured) return parsedConfigured;
+  if (process.env.NANOCLAW_USAGE_READER_BRIDGE_URL) return [...HOST_USAGE_READER_BRIDGE_COMMAND];
   return [...FALLBACK_APP_SERVER_USAGE_COMMAND];
 }
 
@@ -237,8 +242,36 @@ function runCodexUsageCommand(
   command: string[],
   cwd: string,
 ): Promise<Pick<CodexUsageSnapshot, 'exit_code' | 'stdout' | 'stderr' | 'error'>> {
+  if (shouldUseHostUsageReaderBridge(command)) return runHostUsageReaderBridge();
   if (shouldUseAppServerProtocol(command)) return runCodexAppServerUsageCommand(command, cwd);
   return runUsageReaderCommand(command, cwd);
+}
+
+function shouldUseHostUsageReaderBridge(command: string[]): boolean {
+  return path.basename(command[0] ?? '') === 'nanoclaw-host-usage-reader';
+}
+
+async function runHostUsageReaderBridge(): Promise<Pick<CodexUsageSnapshot, 'exit_code' | 'stdout' | 'stderr' | 'error'>> {
+  const url = process.env.NANOCLAW_USAGE_READER_BRIDGE_URL;
+  if (!url) return { exit_code: null, stdout: '', stderr: '', error: 'Usage reader bridge URL is not configured' };
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), HOST_USAGE_READER_BRIDGE_TIMEOUT_MS);
+  touchHeartbeat();
+  try {
+    const response = await fetch(url, { method: 'POST', signal: controller.signal });
+    const stdout = await response.text();
+    touchHeartbeat();
+    if (!response.ok) {
+      const parsed = parseJson(stdout) as { error?: unknown } | undefined;
+      const detail = parsed && typeof parsed.error === 'string' ? parsed.error : `HTTP ${response.status}`;
+      return { exit_code: response.status, stdout, stderr: '', error: `Usage reader bridge: ${detail}` };
+    }
+    return { exit_code: 0, stdout, stderr: '' };
+  } catch (err) {
+    return { exit_code: null, stdout: '', stderr: '', error: `Usage reader bridge: ${err instanceof Error ? err.message : String(err)}` };
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 function shouldUseAppServerProtocol(command: string[]): boolean {
@@ -478,8 +511,17 @@ function reportUsageDelta(routing: RoutingContext, delta: CodexUsageDelta): void
 export function formatUsageDelta(delta: CodexUsageDelta): string {
   const lines = [`Codex usage for job ${delta.job_id}:`];
   const lifetimeTokensDelta = delta.deltas['summary.lifetimeTokens'];
+  const weeklyLimitUsed = delta.current_values?.['snapshot.rateLimits.rateLimits.primary.usedPercent'];
+  const weeklyLimitDelta = delta.deltas['snapshot.rateLimits.rateLimits.primary.usedPercent'];
   if (typeof lifetimeTokensDelta === 'number' && Number.isFinite(lifetimeTokensDelta) && lifetimeTokensDelta !== 0) {
     lines.push(`- summary.lifetimeTokens: ${formatNumber(lifetimeTokensDelta)}`);
+  } else if (typeof weeklyLimitUsed === 'number' && Number.isFinite(weeklyLimitUsed)) {
+    const deltaText = typeof weeklyLimitDelta === 'number' && Number.isFinite(weeklyLimitDelta)
+      ? `${weeklyLimitDelta >= 0 ? '+' : ''}${formatNumber(weeklyLimitDelta)} percentage points`
+      : 'unavailable';
+    lines.push(`- Weekly limit usage delta: ${deltaText}`);
+  } else if (delta.unavailable_reason) {
+    lines.push(`- Usage unavailable: ${delta.unavailable_reason}`);
   } else {
     lines.push('- No measurable Codex token delta detected');
   }
