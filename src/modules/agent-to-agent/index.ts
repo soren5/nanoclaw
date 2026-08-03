@@ -99,6 +99,8 @@ for (const action of [
   'provision.wake',
   'provision.smoke',
   'provision.get_smoke',
+  'provision.list_children',
+  'provision.remove',
 ]) {
   registerDeliveryAction(
     action,

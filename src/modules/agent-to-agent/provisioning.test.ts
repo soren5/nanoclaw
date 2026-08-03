@@ -47,6 +47,9 @@ import type { AgentGroup, Session } from '../../types.js';
 import { getLiveRelation } from './relations.js';
 import {
   getProvisionedStatus,
+  dispatchProvisionedChild,
+  listProvisionedChildren,
+  removeProvisionedChild,
   requestAgentProvision,
   runProvisionedSmokeTest,
   wakeProvisionedChild,
@@ -260,6 +263,36 @@ describe('owner-approved autonomous provisioning', () => {
     );
     expect(requestApproval).not.toHaveBeenCalled();
     expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_provision_requests').get()).toMatchObject({ n: 1 });
+  });
+
+  it('lists and removes only a direct child whose derived grants permit it', async () => {
+    await requestAgentProvision(
+      {
+        template_id: 'local-test',
+        display_name: 'Disposable',
+        requested_actions: ['list-agents', 'remove-child'],
+      },
+      session,
+    );
+    const request = getDb().prepare('SELECT * FROM agent_provision_requests').get() as Record<string, string>;
+    await approval()({ session, payload: { request_id: request.request_id }, approval: { approval_id: 'owner' } });
+    const childId = (
+      getDb()
+        .prepare('SELECT provisioned_child_group_id FROM agent_provision_requests WHERE request_id=?')
+        .get(request.request_id) as {
+        provisioned_child_group_id: string;
+      }
+    ).provisioned_child_group_id;
+    expect(listProvisionedChildren(session)).toMatchObject({
+      ok: true,
+      children: [expect.objectContaining({ agent_group_id: childId })],
+    });
+    expect(await removeProvisionedChild(session, childId)).toMatchObject({
+      ok: true,
+      removed_agent_group_ids: [childId],
+    });
+    expect(getLiveRelation(childId)).toBeUndefined();
+    expect(await dispatchProvisionedChild(session, childId, 'must not run')).toMatchObject({ ok: false });
   });
 
   it('exposes only redacted status and runs a fixed smoke fixture for an authorized parent', async () => {

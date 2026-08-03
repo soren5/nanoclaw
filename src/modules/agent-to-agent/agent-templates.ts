@@ -23,6 +23,7 @@ const projectActions = [
   'list-agents',
   'get-status',
   'run-smoke-test',
+  'remove-child',
 ] as const;
 const repositoryRead = ['read'] as const;
 const repositoryCoding = ['read', 'branch-write', 'pr-create'] as const;

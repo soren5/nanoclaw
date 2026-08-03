@@ -25,13 +25,20 @@ import {
 import { getAgentTemplate, templateRevision } from './agent-templates.js';
 import { delegateGrant, findEffectiveGrant, issueRootGrant } from './capabilities.js';
 import { createDestination, getDestinationByName, normalizeName } from './db/agent-destinations.js';
-import { createRelation, getLiveRelation } from './relations.js';
+import { createRelation, getLiveRelation, removeRelationSubtree } from './relations.js';
 import { writeDestinations } from './write-destinations.js';
 import { probeLocalModel } from './local-model-health.js';
 import type { AgentGroup, MessagingGroup, Session } from '../../types.js';
 
 const DISCORD = /^discord:([1-9][0-9]{4,24}):([1-9][0-9]{4,24})$/;
-const ACTIONS = new Set(['activate-child', 'dispatch-child', 'list-agents', 'get-status', 'run-smoke-test']);
+const ACTIONS = new Set([
+  'activate-child',
+  'dispatch-child',
+  'list-agents',
+  'get-status',
+  'run-smoke-test',
+  'remove-child',
+]);
 const MAX_OVERLAY = 8_000;
 const MAX_NAME = 64;
 const REPOSITORY_ID = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -628,6 +635,17 @@ export async function handleProvisionAction(content: Record<string, unknown>, se
       ...getProvisionedSmokeTest(session, child),
     });
   }
+  if (content.action === 'provision.list_children') {
+    return answer(session, { operation: 'provision.list_children', ...listProvisionedChildren(session) });
+  }
+  if (content.action === 'provision.remove') {
+    const child = typeof content.child_agent_group_id === 'string' ? content.child_agent_group_id : '';
+    return answer(session, {
+      operation: 'provision.remove',
+      child_agent_group_id: child,
+      ...(await removeProvisionedChild(session, child)),
+    });
+  }
   answer(session, { ok: false, error: 'Unknown provisioning operation.' });
 }
 
@@ -681,6 +699,92 @@ export async function dispatchProvisionedChild(
   lifecycle(childId, 'running', { dispatched_by: parent.agent_group_id });
   await wakeContainer(session);
   return { ok: true };
+}
+
+/** Redacted direct-child inventory; a parent never sees siblings or ancestors. */
+export function listProvisionedChildren(parent: Session): Record<string, unknown> {
+  const rows = getDb()
+    .prepare(
+      `SELECT r.child_agent_group_id, p.template_id, p.display_name, p.projection_state
+       FROM agent_relations r JOIN agent_provision_requests p ON p.provisioned_child_group_id=r.child_agent_group_id
+       WHERE r.parent_agent_group_id=? AND r.removed_at IS NULL AND p.state='provisioned'
+       ORDER BY p.created_at`,
+    )
+    .all(parent.agent_group_id) as Array<{
+    child_agent_group_id: string;
+    template_id: string;
+    display_name: string;
+    projection_state: string;
+  }>;
+  const visible = rows.filter((child) =>
+    findEffectiveGrant(parent.agent_group_id, {
+      resourceType: 'factory-relation',
+      resourceId: child.child_agent_group_id,
+      action: 'list-agents',
+    }),
+  );
+  return {
+    ok: true,
+    children: visible.map((child) => ({
+      agent_group_id: child.child_agent_group_id,
+      name: child.display_name,
+      template_id: child.template_id,
+      projection_state: child.projection_state,
+    })),
+  };
+}
+
+/**
+ * Removes only the caller's direct provisioned subtree. Durable identities and
+ * audit history remain; live relations, derived grants, and contract-created
+ * routes are revoked before a future host operation can use them.
+ */
+export async function removeProvisionedChild(parent: Session, childId: string): Promise<Record<string, unknown>> {
+  if (!hasChildCapability(parent, childId, 'remove-child'))
+    return { ok: false, error: 'Child removal is not authorized.' };
+  const descendants = getDb()
+    .prepare(
+      `WITH RECURSIVE subtree(id) AS (
+         SELECT child_agent_group_id FROM agent_relations WHERE child_agent_group_id=? AND removed_at IS NULL
+         UNION ALL
+         SELECT r.child_agent_group_id FROM agent_relations r JOIN subtree s ON r.parent_agent_group_id=s.id
+         WHERE r.removed_at IS NULL
+       ) SELECT id FROM subtree`,
+    )
+    .all(childId) as Array<{ id: string }>;
+  if (!descendants.length) return { ok: false, error: 'Child is not live.' };
+  const ids = descendants.map((row) => row.id);
+  const placeholders = ids.map(() => '?').join(',');
+  getDb().transaction(() => {
+    removeRelationSubtree(parent.agent_group_id, childId);
+    const removedAt = now();
+    getDb()
+      .prepare(
+        `UPDATE capability_grants SET revoked_at=?
+         WHERE revoked_at IS NULL AND (subject_agent_group_id IN (${placeholders}) OR resource_id IN (${placeholders}))`,
+      )
+      .run(removedAt, ...ids, ...ids);
+    // Destinations created by provisioning only point to a removed agent or
+    // belong to a removed agent. Project messaging groups are deliberately
+    // retained because they are shared parent-first infrastructure.
+    getDb()
+      .prepare(
+        `DELETE FROM agent_destinations
+         WHERE agent_group_id IN (${placeholders}) OR (target_type='agent' AND target_id IN (${placeholders}))`,
+      )
+      .run(...ids, ...ids);
+    getDb()
+      .prepare(
+        `UPDATE project_agents SET removed_at=? WHERE agent_group_id IN (${placeholders}) AND removed_at IS NULL`,
+      )
+      .run(removedAt, ...ids);
+  })();
+  for (const id of ids) lifecycle(id, 'revoked', { revoked_by: parent.agent_group_id });
+  audit(null, parent.agent_group_id, 'provision.remove', 'allowed', {
+    child_agent_group_id: childId,
+    removed: ids.length,
+  });
+  return { ok: true, removed_agent_group_ids: ids };
 }
 
 function hasChildCapability(parent: Session, childId: string, action: string): boolean {
