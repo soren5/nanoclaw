@@ -411,7 +411,16 @@ export async function handleProjectAction(content: Record<string, unknown>, sess
     audit(session.agent_group_id, projectId || null, null, operation, 'denied', content);
     return reply(session, { ok: false, error: 'Project not found or caller is not a live project member.' });
   }
-  if (operation === 'project.create_child') return createChild(session, p, content);
+  // Legacy project creation predates the owner-approved provisioning
+  // contract. Keep existing project lifecycle operations available, but never
+  // let this compatibility route materialize a new child without approval.
+  if (operation === 'project.create_child') {
+    audit(session.agent_group_id, p.project_id, null, operation, 'denied', content);
+    return reply(session, {
+      ok: false,
+      error: 'Legacy project creation is disabled; use factory_request_agent_provision.',
+    });
+  }
   if (operation === 'project.dispatch_child') return dispatch(session, p, content);
   if (operation === 'project.wire_descendant') return wire(session, p, content);
   if (operation === 'project.remove_descendant') return remove(session, p, content);
