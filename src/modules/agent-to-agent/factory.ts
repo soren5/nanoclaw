@@ -13,6 +13,12 @@ import { restartAgentGroupContainers } from '../../container-restart.js';
 import { getAgentGroup, getAgentGroupByFolder, createAgentGroup } from '../../db/agent-groups.js';
 import { getContainerConfig, updateContainerConfigScalars } from '../../db/container-configs.js';
 import { getDb, hasTable } from '../../db/connection.js';
+import {
+  createMessagingGroup,
+  getMessagingGroupAgents,
+  getMessagingGroupByPlatform,
+} from '../../db/messaging-groups.js';
+import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { initGroupFilesystem } from '../../group-init.js';
 import { PERSONA_PREPEND_FILE, readGroupPersona } from '../../group-persona.js';
 import { log } from '../../log.js';
@@ -22,14 +28,21 @@ import {
   registerApprovalResolvedHandler,
   requestApproval,
 } from '../approvals/index.js';
-import { createDestination, getDestinationByName, normalizeName } from './db/agent-destinations.js';
+import {
+  createDestination,
+  deleteDestination,
+  getDestinationByName,
+  getDestinationByTarget,
+  normalizeName,
+} from './db/agent-destinations.js';
+import { findEffectiveGrant } from './capabilities.js';
 import { writeDestinations } from './write-destinations.js';
-import type { AgentGroup, Session } from '../../types.js';
+import type { AgentGroup, MessagingGroupAgent, Session } from '../../types.js';
 
 export const COPILOT_FACTORY_GROUP_ID = 'ag-2368054c-2186-47cd-9ebe-4d4868176377';
 const LOCAL_MODELS = new Set(['google/gemma-4-12b-qat', 'qwen/qwen3.6-27b']);
 const ROLES = new Set(['researcher', 'reviewer', 'classifier', 'formatter']);
-const ENROLLABLE_TEMPLATES = new Set([...ROLES, 'requirements', 'benchmarker', 'librarian']);
+const ENROLLABLE_TEMPLATES = new Set([...ROLES, 'requirements', 'benchmarker', 'librarian', 'junior']);
 const MAX_PATCH_CHARS = 8_000;
 const CAPABILITIES = new Set([
   'additional_read_only_data',
@@ -51,6 +64,31 @@ type ManagedRow = {
   enrolled_at: string;
   enrolled_by_owner_id: string | null;
 };
+
+type FactoryChannelWiring = {
+  wiring_id: string;
+  factory_parent_group_id: string;
+  agent_group_id: string;
+  channel_type: string;
+  platform_id: string;
+  messaging_group_id: string | null;
+  destination_local_name: string;
+  created_messaging_group: number;
+  policy_json: string;
+  created_at: string;
+  revoked_at: string | null;
+};
+
+const DISCORD_PLATFORM_ID = /^discord:([1-9][0-9]{4,24}):([1-9][0-9]{4,24})$/;
+const FACTORY_CHANNEL_POLICY = {
+  engage_mode: 'mention-sticky',
+  sender_scope: 'known',
+  unknown_sender_policy: 'strict',
+  session_mode: 'per-thread',
+  ignored_message_policy: 'drop',
+  threads: 1,
+  priority: 0,
+} as const;
 
 function sha(value: unknown): string {
   return `sha256:${crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
@@ -96,6 +134,72 @@ function managed(id: string): ManagedRow | undefined {
   return getDb()
     .prepare('SELECT * FROM factory_managed_agents WHERE agent_group_id = ? AND factory_parent_group_id = ?')
     .get(id, COPILOT_FACTORY_GROUP_ID) as ManagedRow | undefined;
+}
+
+function channelWiring(
+  agentGroupId: string,
+  channelType: string,
+  platformId: string,
+): FactoryChannelWiring | undefined {
+  if (!hasTable(getDb(), 'factory_channel_wirings')) return undefined;
+  return getDb()
+    .prepare(
+      `SELECT * FROM factory_channel_wirings
+       WHERE factory_parent_group_id=? AND agent_group_id=? AND channel_type=? AND platform_id=? AND revoked_at IS NULL`,
+    )
+    .get(COPILOT_FACTORY_GROUP_ID, agentGroupId, channelType, platformId) as FactoryChannelWiring | undefined;
+}
+
+function validateDiscordChannel(channelType: unknown, platformId: unknown): string | undefined {
+  if (channelType !== 'discord' || typeof platformId !== 'string') return undefined;
+  const match = DISCORD_PLATFORM_ID.exec(platformId);
+  // A canonical server-qualified ID is required. `discord:@me:*` is a DM and
+  // deliberately cannot pass this validation.
+  return match ? `discord:${match[1]}:${match[2]}` : undefined;
+}
+
+function hasChannelGrant(session: Session, target: string, platformId: string): boolean {
+  return !!findEffectiveGrant(session.agent_group_id, {
+    resourceType: 'channel',
+    resourceId: platformId,
+    action: 'wire-descendant',
+    constraints: { descendant_agent_group_id: target },
+  });
+}
+
+function projectDestinations(agentGroupId: string): number {
+  let projected = 0;
+  for (const targetSession of getSessionsByAgentGroup(agentGroupId)) {
+    try {
+      writeDestinations(agentGroupId, targetSession.id);
+      projected++;
+    } catch (err) {
+      log.warn('Factory channel wiring could not project destinations', {
+        agentGroupId,
+        sessionId: targetSession.id,
+        err,
+      });
+    }
+  }
+  return projected;
+}
+
+function localChannelName(agentGroupId: string): string {
+  let name = 'discord';
+  let suffix = 2;
+  while (getDestinationByName(agentGroupId, name)) name = `discord-${suffix++}`;
+  return name;
+}
+
+function wirePayload(wiring: FactoryChannelWiring): Record<string, unknown> {
+  return {
+    wiring_id: wiring.wiring_id,
+    agent_group_id: wiring.agent_group_id,
+    channel_type: wiring.channel_type,
+    platform_id: wiring.platform_id,
+    policy: JSON.parse(wiring.policy_json) as Record<string, unknown>,
+    status: 'wired',
+  };
 }
 function deny(
   session: Session,
@@ -309,6 +413,217 @@ async function requestCapability(session: Session, content: Record<string, unkno
   result(session, { ok: true, operation: 'factory.request_capability_change', status: 'pending_owner_approval' });
 }
 
+function wireAgentChannel(session: Session, content: Record<string, unknown>): void {
+  const operation = 'factory.wire_agent_channel';
+  const target = typeof content.agent_group_id === 'string' ? content.agent_group_id : '';
+  const platformId = validateDiscordChannel(content.channel_type, content.platform_id);
+  if (
+    !target ||
+    !platformId ||
+    Object.keys(content).some(
+      (key) => !['action', 'requestId', 'agent_group_id', 'channel_type', 'platform_id'].includes(key),
+    )
+  ) {
+    return deny(
+      session,
+      operation,
+      content,
+      'Use an enrolled agent and canonical Discord server channel ID.',
+      target || null,
+    );
+  }
+  if (!managed(target)) return deny(session, operation, content, 'Managed agent not found.', target);
+  if (!hasChannelGrant(session, target, platformId))
+    return deny(session, operation, content, 'Capability denied for this descendant and Discord channel.', target);
+
+  const existing = channelWiring(target, 'discord', platformId);
+  if (existing) {
+    audit(session.agent_group_id, target, operation, 'idempotent', content);
+    return result(session, {
+      ok: true,
+      operation,
+      ...wirePayload(existing),
+      projected_sessions: projectDestinations(target),
+    });
+  }
+  const occupied = getDb()
+    .prepare(
+      `SELECT agent_group_id FROM factory_channel_wirings
+       WHERE channel_type=? AND platform_id=? AND revoked_at IS NULL LIMIT 1`,
+    )
+    .get('discord', platformId) as { agent_group_id: string } | undefined;
+  if (occupied)
+    return deny(session, operation, content, 'This Discord channel already has a factory-managed responder.', target);
+
+  let messagingGroup = getMessagingGroupByPlatform('discord', platformId, 'discord');
+  const createdMessagingGroup = !messagingGroup;
+  if (!messagingGroup) {
+    messagingGroup = {
+      id: crypto.randomUUID(),
+      channel_type: 'discord',
+      platform_id: platformId,
+      instance: 'discord',
+      name: getAgentGroup(target)?.name ?? null,
+      is_group: 1,
+      unknown_sender_policy: 'strict',
+      created_at: new Date().toISOString(),
+    };
+  } else if (messagingGroup.is_group !== 1 || messagingGroup.unknown_sender_policy !== 'strict') {
+    return deny(
+      session,
+      operation,
+      content,
+      'Existing Discord channel is not a compatible strict server-channel group.',
+      target,
+    );
+  }
+
+  // A pre-existing wiring or reply destination was not created by this
+  // factory path. Refuse to take it over rather than mutating unrelated config.
+  if (getMessagingGroupAgents(messagingGroup.id).length > 0)
+    return deny(session, operation, content, 'This Discord channel already has a responder.', target);
+  if (getDestinationByTarget(target, 'channel', messagingGroup.id))
+    return deny(session, operation, content, 'Target has a pre-existing destination for this channel.', target);
+
+  const now = new Date().toISOString();
+  const destinationLocalName = localChannelName(target);
+  const wiring: FactoryChannelWiring = {
+    wiring_id: crypto.randomUUID(),
+    factory_parent_group_id: session.agent_group_id,
+    agent_group_id: target,
+    channel_type: 'discord',
+    platform_id: platformId,
+    messaging_group_id: messagingGroup.id,
+    destination_local_name: destinationLocalName,
+    created_messaging_group: createdMessagingGroup ? 1 : 0,
+    policy_json: JSON.stringify(FACTORY_CHANNEL_POLICY),
+    created_at: now,
+    revoked_at: null,
+  };
+  const route: MessagingGroupAgent = {
+    id: crypto.randomUUID(),
+    messaging_group_id: messagingGroup.id,
+    agent_group_id: target,
+    engage_mode: FACTORY_CHANNEL_POLICY.engage_mode,
+    engage_pattern: null,
+    sender_scope: FACTORY_CHANNEL_POLICY.sender_scope,
+    ignored_message_policy: FACTORY_CHANNEL_POLICY.ignored_message_policy,
+    session_mode: FACTORY_CHANNEL_POLICY.session_mode,
+    threads: FACTORY_CHANNEL_POLICY.threads,
+    priority: FACTORY_CHANNEL_POLICY.priority,
+    created_at: now,
+  };
+  getDb().transaction(() => {
+    if (createdMessagingGroup) createMessagingGroup(messagingGroup!);
+    getDb()
+      .prepare(
+        `INSERT INTO messaging_group_agents
+         (id, messaging_group_id, agent_group_id, engage_mode, engage_pattern, sender_scope, ignored_message_policy,
+          session_mode, threads, priority, created_at)
+         VALUES (@id, @messaging_group_id, @agent_group_id, @engage_mode, @engage_pattern, @sender_scope,
+          @ignored_message_policy, @session_mode, @threads, @priority, @created_at)`,
+      )
+      .run(route);
+    createDestination({
+      agent_group_id: target,
+      local_name: destinationLocalName,
+      target_type: 'channel',
+      target_id: messagingGroup!.id,
+      created_at: now,
+    });
+    getDb()
+      .prepare(
+        `INSERT INTO factory_channel_wirings
+         (wiring_id, factory_parent_group_id, agent_group_id, channel_type, platform_id, messaging_group_id,
+          destination_local_name, created_messaging_group, policy_json, created_at)
+         VALUES (@wiring_id, @factory_parent_group_id, @agent_group_id, @channel_type, @platform_id, @messaging_group_id,
+          @destination_local_name, @created_messaging_group, @policy_json, @created_at)`,
+      )
+      .run(wiring);
+  })();
+  const projected = projectDestinations(target);
+  audit(session.agent_group_id, target, operation, 'allowed', content);
+  result(session, { ok: true, operation, ...wirePayload(wiring), projected_sessions: projected });
+}
+
+function listChannelWirings(session: Session, content: Record<string, unknown>): void {
+  const operation = 'factory.list_channel_wirings';
+  const target =
+    content.agent_group_id === undefined
+      ? undefined
+      : typeof content.agent_group_id === 'string'
+        ? content.agent_group_id
+        : '';
+  if (target === '') return deny(session, operation, content, 'agent_group_id must be a string when supplied.');
+  if (target && !managed(target)) return deny(session, operation, content, 'Managed agent not found.', target);
+  const rows = getDb()
+    .prepare(
+      `SELECT * FROM factory_channel_wirings
+       WHERE factory_parent_group_id=? AND revoked_at IS NULL ${target ? 'AND agent_group_id=?' : ''}
+       ORDER BY created_at`,
+    )
+    .all(...(target ? [session.agent_group_id, target] : [session.agent_group_id])) as FactoryChannelWiring[];
+  audit(session.agent_group_id, target ?? null, operation, 'allowed', content);
+  result(session, { ok: true, operation, wirings: rows.map(wirePayload) });
+}
+
+function unwireAgentChannel(session: Session, content: Record<string, unknown>): void {
+  const operation = 'factory.unwire_agent_channel';
+  const target = typeof content.agent_group_id === 'string' ? content.agent_group_id : '';
+  const platformId = validateDiscordChannel(content.channel_type, content.platform_id);
+  if (!target || !platformId)
+    return deny(
+      session,
+      operation,
+      content,
+      'Use an enrolled agent and canonical Discord server channel ID.',
+      target || null,
+    );
+  if (!managed(target)) return deny(session, operation, content, 'Managed agent not found.', target);
+  if (!hasChannelGrant(session, target, platformId))
+    return deny(session, operation, content, 'Capability denied for this descendant and Discord channel.', target);
+  const wiring = channelWiring(target, 'discord', platformId);
+  if (!wiring) {
+    audit(session.agent_group_id, target, operation, 'idempotent', content);
+    return result(session, {
+      ok: true,
+      operation,
+      agent_group_id: target,
+      channel_type: 'discord',
+      platform_id: platformId,
+      status: 'unwired',
+    });
+  }
+  getDb().transaction(() => {
+    getDb()
+      .prepare('DELETE FROM messaging_group_agents WHERE messaging_group_id=? AND agent_group_id=?')
+      .run(wiring.messaging_group_id, target);
+    const destination = getDestinationByName(target, wiring.destination_local_name);
+    if (destination?.target_type === 'channel' && destination.target_id === wiring.messaging_group_id)
+      deleteDestination(target, wiring.destination_local_name);
+    getDb()
+      .prepare('UPDATE factory_channel_wirings SET revoked_at=? WHERE wiring_id=?')
+      .run(new Date().toISOString(), wiring.wiring_id);
+    if (
+      wiring.created_messaging_group === 1 &&
+      wiring.messaging_group_id &&
+      getMessagingGroupAgents(wiring.messaging_group_id).length === 0
+    )
+      getDb().prepare('DELETE FROM messaging_groups WHERE id=?').run(wiring.messaging_group_id);
+  })();
+  const projected = projectDestinations(target);
+  audit(session.agent_group_id, target, operation, 'allowed', content);
+  result(session, {
+    ok: true,
+    operation,
+    agent_group_id: target,
+    channel_type: 'discord',
+    platform_id: platformId,
+    status: 'unwired',
+    projected_sessions: projected,
+  });
+}
+
 export async function handleFactoryAction(content: Record<string, unknown>, session: Session): Promise<void> {
   const operation = typeof content.action === 'string' ? content.action : 'factory.unknown';
   if (!isCopilot(session)) return deny(session, operation, content, 'Factory is restricted to the Copilot group.');
@@ -342,6 +657,9 @@ export async function handleFactoryAction(content: Record<string, unknown>, sess
   if (operation === 'factory.create_local_agent') return createChild(session, content);
   if (operation === 'factory.update_instructions') return updateInstructions(session, content);
   if (operation === 'factory.request_capability_change') return requestCapability(session, content);
+  if (operation === 'factory.wire_agent_channel') return wireAgentChannel(session, content);
+  if (operation === 'factory.list_channel_wirings') return listChannelWirings(session, content);
+  if (operation === 'factory.unwire_agent_channel') return unwireAgentChannel(session, content);
   return deny(session, operation, content, 'Unknown factory operation.');
 }
 

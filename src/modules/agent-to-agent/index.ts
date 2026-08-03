@@ -68,6 +68,8 @@ registerDeliveryAction(
   handleFactoryAction,
   unguarded('factory handler authenticates Copilot and authorizes every operation'),
 );
+for (const action of ['factory.wire_agent_channel', 'factory.list_channel_wirings', 'factory.unwire_agent_channel'])
+  registerDeliveryAction(action, handleFactoryAction, unguarded('factory handler enforces host grants'));
 
 registerApprovalHandler(A2A_MESSAGE_GATE_ACTION, applyA2aMessageGate);
 for (const action of [

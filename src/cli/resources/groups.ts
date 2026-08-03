@@ -283,7 +283,7 @@ registerResource({
       hostOnly: true,
       description:
         'Enroll an existing agent in the Copilot Agent Factory. OPERATOR-ONLY: this grants no new runtime access; it only makes an explicitly named agent visible to the narrow factory API. ' +
-        'Use --id <group-id> --template <requirements|benchmarker|librarian|researcher|reviewer|classifier|formatter>.',
+        'Use --id <group-id> --template <requirements|benchmarker|librarian|junior|researcher|reviewer|classifier|formatter>.',
       handler: async (args) => {
         const id = args.id as string;
         const template = args.template as string;
@@ -296,7 +296,7 @@ registerResource({
       access: 'approval',
       hostOnly: true,
       description:
-        'OWNER-ONLY: issue one exact root capability. Use --id <group-id> --resource-type <type> --resource-id <id> --action <action>.',
+        'OWNER-ONLY: issue one exact root capability. Use --id <group-id> --resource-type <type> --resource-id <id> --action <action>. Optional constraints: --branch-prefix, --head-prefix, --descendant-agent-group-id.',
       handler: async (args) => {
         const id = args.id as string;
         const resourceType = args.resource_type as string;
@@ -306,11 +306,11 @@ registerResource({
           throw new Error('--id, --resource-type, --resource-id, and --action are required');
         const branchPrefix = args.branch_prefix as string | undefined;
         const headPrefix = args.head_prefix as string | undefined;
-        const constraints = branchPrefix
-          ? { branch_prefix: branchPrefix }
-          : headPrefix
-            ? { head_prefix: headPrefix }
-            : undefined;
+        const descendantAgentGroupId = args.descendant_agent_group_id as string | undefined;
+        const constraints: Record<string, string> = {};
+        if (branchPrefix) constraints.branch_prefix = branchPrefix;
+        if (headPrefix) constraints.head_prefix = headPrefix;
+        if (descendantAgentGroupId) constraints.descendant_agent_group_id = descendantAgentGroupId;
         const grantId = issueRootGrant(id, { resourceType, resourceId, action, constraints }, 'operator:ncl');
         return {
           granted: true,
@@ -319,6 +319,7 @@ registerResource({
           resource_type: resourceType,
           resource_id: resourceId,
           action,
+          constraints,
         };
       },
     },
