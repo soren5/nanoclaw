@@ -26,6 +26,7 @@ import { migration024 } from './024-project-channel-factory.js';
 import { migration025 } from './025-agent-relations.js';
 import { migration026 } from './026-agent-provisioning.js';
 import { migration027 } from './027-agent-smoke-tests.js';
+import { migration028 } from './028-agent-repository-profiles.js';
 
 export interface Migration {
   version: number;
@@ -68,6 +69,7 @@ export const migrations: Migration[] = [
   migration025,
   migration026,
   migration027,
+  migration028,
 ];
 
 /** Row shape of PRAGMA foreign_key_check. Child rowids are stable across a

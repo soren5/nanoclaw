@@ -18,7 +18,7 @@ import {
   requestApproval,
 } from '../approvals/index.js';
 import { getAgentTemplate, templateRevision } from './agent-templates.js';
-import { findEffectiveGrant, issueRootGrant } from './capabilities.js';
+import { delegateGrant, findEffectiveGrant, issueRootGrant } from './capabilities.js';
 import { createDestination, getDestinationByName, normalizeName } from './db/agent-destinations.js';
 import { createRelation, getLiveRelation } from './relations.js';
 import { writeDestinations } from './write-destinations.js';
@@ -28,6 +28,7 @@ const DISCORD = /^discord:([1-9][0-9]{4,24}):([1-9][0-9]{4,24})$/;
 const ACTIONS = new Set(['activate-child', 'dispatch-child', 'list-agents', 'get-status', 'run-smoke-test']);
 const MAX_OVERLAY = 8_000;
 const MAX_NAME = 64;
+const REPOSITORY_ID = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SMOKE_FIXTURES: Record<string, { prompt: string; maxOutputChars: number }> = {
   'basic-agent-message': {
     prompt: 'Host smoke test: reply with exactly `SMOKE_OK` and no other text.',
@@ -193,6 +194,7 @@ function requestPayload(
     !validOverlay(overlay) ||
     !actions.every((action) => ACTIONS.has(action)) ||
     !parentCanProvision(session.agent_group_id, actions) ||
+    (repositoryId !== null && !REPOSITORY_ID.test(repositoryId)) ||
     (content.requested_actions !== undefined && !Array.isArray(content.requested_actions)) ||
     (channelObject &&
       !Object.keys(channelObject).every((key) => ['channel_type', 'platform_id', 'mode'].includes(key))) ||
@@ -333,6 +335,58 @@ function materialize(request: ProvisionRow, session: Session, approvalId: string
         target_id: parent.id,
         created_at: createdAt,
       });
+      if (request.repository_id) {
+        const rootParent = !getLiveRelation(parent.id);
+        const parentPrefixes = new Map<string, string>();
+        for (const action of template.repositoryActions) {
+          const parentGrant = rootParent
+            ? undefined
+            : findEffectiveGrant(parent.id, {
+                resourceType: 'repository',
+                resourceId: request.repository_id,
+                action,
+              });
+          if (!rootParent && !parentGrant) throw new Error(`Parent lacks repository ${action} authority.`);
+          const constraints = parentGrant ? (JSON.parse(parentGrant.constraints_json) as Record<string, unknown>) : {};
+          const parentPrefix =
+            action === 'pr-create'
+              ? typeof constraints.head_prefix === 'string'
+                ? constraints.head_prefix
+                : null
+              : typeof constraints.branch_prefix === 'string'
+                ? constraints.branch_prefix
+                : null;
+          const prefix = parentPrefix ?? `nanoclaw/${groupId}/`;
+          // A nested child must be strictly narrower than its parent's branch
+          // namespace; roots derive their own owner-approved namespace.
+          const childPrefix = rootParent ? prefix : `${prefix}${groupId}/`;
+          parentPrefixes.set(action, childPrefix);
+          const capability = {
+            resourceType: 'repository',
+            resourceId: request.repository_id,
+            action,
+            constraints: action === 'pr-create' ? { head_prefix: childPrefix } : { branch_prefix: childPrefix },
+          };
+          if (rootParent) issueRootGrant(groupId, capability, `approval:${approvalId}`);
+          else delegateGrant(parent.id, groupId, capability);
+        }
+        getDb()
+          .prepare(
+            `INSERT INTO agent_repository_profiles
+             (agent_group_id, repository_id, branch_prefix, head_prefix, allowed_actions_json, merge_policy, provision_request_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            groupId,
+            request.repository_id,
+            parentPrefixes.get('branch-write') ?? parentPrefixes.get('read') ?? `nanoclaw/${groupId}/`,
+            parentPrefixes.get('pr-create') ?? `nanoclaw/${groupId}/`,
+            JSON.stringify(template.repositoryActions),
+            template.mergePolicy,
+            request.request_id,
+            createdAt,
+          );
+      }
       for (const action of JSON.parse(request.requested_actions_json) as string[]) {
         // The owner approval is the root authority; each operation is still
         // restricted to this exact direct child.

@@ -192,4 +192,34 @@ describe('owner-approved autonomous provisioning', () => {
       getDb().prepare('SELECT fixture_id, state FROM agent_smoke_test_results WHERE agent_group_id=?').get(childId),
     ).toMatchObject({ fixture_id: 'basic-agent-message', state: 'running' });
   });
+
+  it('materializes a template-bounded, credential-free repository broker profile', async () => {
+    await requestAgentProvision(
+      { template_id: 'local-coding', display_name: 'Code Writer', repository_id: 'soren5/agent-monitoring-ui' },
+      session,
+    );
+    const request = getDb().prepare('SELECT * FROM agent_provision_requests').get() as Record<string, string>;
+    await approval()({
+      session,
+      payload: { request_id: request.request_id },
+      approval: { approval_id: 'owner-approval' },
+    });
+    const childId = (
+      getDb()
+        .prepare('SELECT provisioned_child_group_id FROM agent_provision_requests WHERE request_id=?')
+        .get(request.request_id) as Record<string, string>
+    ).provisioned_child_group_id;
+    expect(
+      getDb()
+        .prepare('SELECT repository_id, merge_policy FROM agent_repository_profiles WHERE agent_group_id=?')
+        .get(childId),
+    ).toMatchObject({ repository_id: 'soren5/agent-monitoring-ui', merge_policy: 'disabled' });
+    expect(
+      getDb()
+        .prepare(
+          "SELECT COUNT(*) AS n FROM capability_grants WHERE subject_agent_group_id=? AND resource_type='repository'",
+        )
+        .get(childId),
+    ).toMatchObject({ n: 3 });
+  });
 });

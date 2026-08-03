@@ -10,6 +10,8 @@ export type AgentTemplate = {
   maxDescendantDepth: number;
   channelModes: readonly ('singleton' | 'project-report' | 'project-alias')[];
   smokeTestId: string;
+  repositoryActions: readonly ('read' | 'branch-write' | 'pr-create' | 'pr-merge')[];
+  mergePolicy: 'disabled' | 'parent-review' | 'automated-checks';
   instructionBase: string;
 };
 
@@ -22,6 +24,8 @@ const projectActions = [
   'get-status',
   'run-smoke-test',
 ] as const;
+const repositoryRead = ['read'] as const;
+const repositoryCoding = ['read', 'branch-write', 'pr-create'] as const;
 
 const templates: Record<string, AgentTemplate> = {
   'requirements-parent': {
@@ -33,6 +37,8 @@ const templates: Record<string, AgentTemplate> = {
     maxDescendantDepth: 4,
     channelModes: ['project-report', 'project-alias'],
     smokeTestId: 'basic-agent-message',
+    repositoryActions: ['read', 'branch-write', 'pr-create', 'pr-merge'],
+    mergePolicy: 'parent-review',
     instructionBase: 'You are a project requirements parent. Create and manage only approved, constrained descendants.',
   },
   api: {
@@ -44,6 +50,8 @@ const templates: Record<string, AgentTemplate> = {
     maxDescendantDepth: 2,
     channelModes: ['project-report', 'project-alias'],
     smokeTestId: 'basic-agent-message',
+    repositoryActions: repositoryCoding,
+    mergePolicy: 'disabled',
     instructionBase: 'You are a constrained API implementation agent. Work only within your assigned project scope.',
   },
   junior: {
@@ -55,6 +63,8 @@ const templates: Record<string, AgentTemplate> = {
     maxDescendantDepth: 1,
     channelModes: ['project-report', 'project-alias'],
     smokeTestId: 'basic-agent-message',
+    repositoryActions: repositoryCoding,
+    mergePolicy: 'disabled',
     instructionBase: 'You are a constrained junior implementation agent. Report findings to your parent.',
   },
   'local-coding': {
@@ -66,6 +76,8 @@ const templates: Record<string, AgentTemplate> = {
     maxDescendantDepth: 1,
     channelModes: ['project-report'],
     smokeTestId: 'basic-agent-message',
+    repositoryActions: repositoryCoding,
+    mergePolicy: 'disabled',
     instructionBase: 'You are a constrained local coding agent. Work only on bounded tasks from your parent.',
   },
   'local-test': {
@@ -77,6 +89,8 @@ const templates: Record<string, AgentTemplate> = {
     maxDescendantDepth: 1,
     channelModes: ['project-report'],
     smokeTestId: 'basic-agent-message',
+    repositoryActions: repositoryRead,
+    mergePolicy: 'disabled',
     instructionBase: 'You are a constrained local testing agent. Return concise test findings to your parent.',
   },
   reviewer: {
@@ -88,6 +102,8 @@ const templates: Record<string, AgentTemplate> = {
     maxDescendantDepth: 1,
     channelModes: ['singleton', 'project-report'],
     smokeTestId: 'basic-agent-message',
+    repositoryActions: repositoryRead,
+    mergePolicy: 'disabled',
     instructionBase: 'You are a constrained reviewer. Report review findings and do not alter runtime configuration.',
   },
   researcher: {
@@ -99,6 +115,8 @@ const templates: Record<string, AgentTemplate> = {
     maxDescendantDepth: 1,
     channelModes: ['singleton', 'project-report'],
     smokeTestId: 'basic-agent-message',
+    repositoryActions: repositoryRead,
+    mergePolicy: 'disabled',
     instructionBase: 'You are a constrained researcher. Return findings to your parent.',
   },
   classifier: {
@@ -110,6 +128,8 @@ const templates: Record<string, AgentTemplate> = {
     maxDescendantDepth: 1,
     channelModes: ['project-report'],
     smokeTestId: 'basic-agent-message',
+    repositoryActions: repositoryRead,
+    mergePolicy: 'disabled',
     instructionBase: 'You are a constrained classification agent. Return structured findings to your parent.',
   },
   formatter: {
@@ -121,6 +141,8 @@ const templates: Record<string, AgentTemplate> = {
     maxDescendantDepth: 1,
     channelModes: ['project-report'],
     smokeTestId: 'basic-agent-message',
+    repositoryActions: repositoryRead,
+    mergePolicy: 'disabled',
     instructionBase: 'You are a constrained formatting agent. Return the requested formatted result to your parent.',
   },
 };
