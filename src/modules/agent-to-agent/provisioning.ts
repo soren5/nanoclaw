@@ -6,9 +6,9 @@ import path from 'path';
 import { GROUPS_DIR } from '../../config.js';
 import { wakeContainer } from '../../container-runner.js';
 import { createAgentGroup, getAgentGroup, getAgentGroupByFolder } from '../../db/agent-groups.js';
-import { updateContainerConfigScalars } from '../../db/container-configs.js';
+import { getContainerConfig, updateContainerConfigScalars } from '../../db/container-configs.js';
 import { getDb, hasTable } from '../../db/connection.js';
-import { getSessionsByAgentGroup } from '../../db/sessions.js';
+import { findSessionByAgentGroup, getSessionsByAgentGroup } from '../../db/sessions.js';
 import { initGroupFilesystem } from '../../group-init.js';
 import { resolveSession, writeSessionMessage } from '../../session-manager.js';
 import {
@@ -28,6 +28,12 @@ const DISCORD = /^discord:([1-9][0-9]{4,24}):([1-9][0-9]{4,24})$/;
 const ACTIONS = new Set(['activate-child', 'dispatch-child', 'list-agents', 'get-status', 'run-smoke-test']);
 const MAX_OVERLAY = 8_000;
 const MAX_NAME = 64;
+const SMOKE_FIXTURES: Record<string, { prompt: string; maxOutputChars: number }> = {
+  'basic-agent-message': {
+    prompt: 'Host smoke test: reply with exactly `SMOKE_OK` and no other text.',
+    maxOutputChars: 128,
+  },
+};
 
 type ProvisionRow = {
   request_id: string;
@@ -68,6 +74,11 @@ function lifecycle(agentId: string, state: string, detail: Record<string, unknow
   getDb()
     .prepare('INSERT INTO agent_lifecycle_events (created_at, agent_group_id, state, detail_json) VALUES (?, ?, ?, ?)')
     .run(now(), agentId, state, JSON.stringify(detail));
+}
+function latestLifecycle(agentId: string): { state: string; created_at: string } | undefined {
+  return getDb()
+    .prepare('SELECT state, created_at FROM agent_lifecycle_events WHERE agent_group_id=? ORDER BY id DESC LIMIT 1')
+    .get(agentId) as { state: string; created_at: string } | undefined;
 }
 function answer(session: Session, payload: Record<string, unknown>): void {
   notifyAgent(session, `Provisioning result: ${JSON.stringify(payload)}`);
@@ -430,6 +441,32 @@ export async function handleProvisionAction(content: Record<string, unknown>, se
     const response = await dispatchProvisionedChild(session, child, task);
     return answer(session, { operation: 'provision.dispatch', child_agent_group_id: child, ...response });
   }
+  if (content.action === 'provision.get_status') {
+    const child = typeof content.child_agent_group_id === 'string' ? content.child_agent_group_id : '';
+    return answer(session, {
+      operation: 'provision.get_status',
+      child_agent_group_id: child,
+      ...getProvisionedStatus(session, child),
+    });
+  }
+  if (content.action === 'provision.wake') {
+    const child = typeof content.child_agent_group_id === 'string' ? content.child_agent_group_id : '';
+    const response = await wakeProvisionedChild(session, child);
+    return answer(session, { operation: 'provision.wake', child_agent_group_id: child, ...response });
+  }
+  if (content.action === 'provision.smoke') {
+    const child = typeof content.child_agent_group_id === 'string' ? content.child_agent_group_id : '';
+    const response = await runProvisionedSmokeTest(session, child);
+    return answer(session, { operation: 'provision.smoke', child_agent_group_id: child, ...response });
+  }
+  if (content.action === 'provision.get_smoke') {
+    const child = typeof content.child_agent_group_id === 'string' ? content.child_agent_group_id : '';
+    return answer(session, {
+      operation: 'provision.get_smoke',
+      child_agent_group_id: child,
+      ...getProvisionedSmokeTest(session, child),
+    });
+  }
   answer(session, { ok: false, error: 'Unknown provisioning operation.' });
 }
 
@@ -483,4 +520,99 @@ export async function dispatchProvisionedChild(
   lifecycle(childId, 'running', { dispatched_by: parent.agent_group_id });
   await wakeContainer(session);
   return { ok: true };
+}
+
+function hasChildCapability(parent: Session, childId: string, action: string): boolean {
+  const relation = getLiveRelation(childId);
+  return (
+    !!relation &&
+    relation.parent_agent_group_id === parent.agent_group_id &&
+    !!findEffectiveGrant(parent.agent_group_id, {
+      resourceType: 'factory-relation',
+      resourceId: childId,
+      action,
+    })
+  );
+}
+
+/** Redacted status is host evidence, never a leak of session/container internals. */
+export function getProvisionedStatus(parent: Session, childId: string): Record<string, unknown> {
+  if (!hasChildCapability(parent, childId, 'get-status'))
+    return { ok: false, error: 'Child status is not authorized.' };
+  const contract = provisionedContract(childId);
+  const config = getContainerConfig(childId);
+  const last = latestLifecycle(childId);
+  const smoke = hasTable(getDb(), 'agent_smoke_test_results')
+    ? (getDb()
+        .prepare(
+          'SELECT state, started_at, finished_at FROM agent_smoke_test_results WHERE agent_group_id=? ORDER BY started_at DESC LIMIT 1',
+        )
+        .get(childId) as Record<string, unknown> | undefined)
+    : undefined;
+  if (!contract || !config) return { ok: true, status: 'not_provisioned' };
+  return {
+    ok: true,
+    status: contract.projection_state === 'pending' ? 'projection_pending' : (last?.state ?? 'provisioned'),
+    template_id: contract.template_id,
+    template_revision: contract.template_revision,
+    provider: config.provider,
+    model: config.model,
+    last_transition: last ? { state: last.state, at: last.created_at } : null,
+    projection_state: contract.projection_state,
+    latest_smoke_test: smoke ?? null,
+  };
+}
+
+/** Wake deliberately creates neither a session nor an audit record. */
+export async function wakeProvisionedChild(parent: Session, childId: string): Promise<{ ok: boolean; error?: string }> {
+  if (!hasChildCapability(parent, childId, 'activate-child'))
+    return { ok: false, error: 'Child wake is not authorized.' };
+  const childSession = findSessionByAgentGroup(childId);
+  if (!childSession) return { ok: false, error: 'Child has no provisioned private session.' };
+  await wakeContainer(childSession);
+  return { ok: true };
+}
+
+export async function runProvisionedSmokeTest(parent: Session, childId: string): Promise<Record<string, unknown>> {
+  if (!hasChildCapability(parent, childId, 'run-smoke-test'))
+    return { ok: false, error: 'Child smoke test is not authorized.' };
+  const contract = provisionedContract(childId);
+  const template = contract && getAgentTemplate(contract.template_id);
+  const fixture = template && SMOKE_FIXTURES[template.smokeTestId];
+  if (!contract || !template || !fixture) return { ok: false, error: 'Child smoke fixture is unavailable.' };
+  const childSession = findSessionByAgentGroup(childId);
+  if (!childSession) return { ok: false, error: 'Child has no provisioned private session.' };
+  const smokeTestId = `smoke-${crypto.randomUUID()}`;
+  getDb()
+    .prepare(
+      "INSERT INTO agent_smoke_test_results (smoke_test_id, agent_group_id, fixture_id, state, started_at) VALUES (?, ?, ?, 'running', ?)",
+    )
+    .run(smokeTestId, childId, template.smokeTestId, now());
+  audit(contract.request_id, parent.agent_group_id, 'provision.smoke', 'started', { fixture_id: template.smokeTestId });
+  writeSessionMessage(childId, childSession.id, {
+    id: `smoke-dispatch-${crypto.randomUUID()}`,
+    kind: 'agent',
+    timestamp: now(),
+    content: fixture.prompt,
+    trigger: 1,
+    sourceSessionId: parent.id,
+  });
+  lifecycle(childId, 'running', {
+    smoke_test_id: smokeTestId,
+    fixture_id: template.smokeTestId,
+    max_output_chars: fixture.maxOutputChars,
+  });
+  await wakeContainer(childSession);
+  return { ok: true, smoke_test_id: smokeTestId, state: 'running' };
+}
+
+export function getProvisionedSmokeTest(parent: Session, childId: string): Record<string, unknown> {
+  if (!hasChildCapability(parent, childId, 'run-smoke-test') && !hasChildCapability(parent, childId, 'get-status'))
+    return { ok: false, error: 'Child smoke result is not authorized.' };
+  const smoke = getDb()
+    .prepare(
+      'SELECT fixture_id, state, output_redacted, started_at, finished_at FROM agent_smoke_test_results WHERE agent_group_id=? ORDER BY started_at DESC LIMIT 1',
+    )
+    .get(childId) as Record<string, unknown> | undefined;
+  return { ok: true, smoke_test: smoke ?? null };
 }

@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { approvalHandlers, notifications, requestApproval, initGroupFilesystem, writeDestinations } = vi.hoisted(() => ({
-  approvalHandlers: new Map<string, (context: Record<string, any>) => Promise<void>>(),
-  notifications: vi.fn(),
-  requestApproval: vi.fn().mockResolvedValue(undefined),
-  initGroupFilesystem: vi.fn(),
-  writeDestinations: vi.fn(),
-}));
+const { approvalHandlers, notifications, requestApproval, initGroupFilesystem, writeDestinations, wakeContainer } =
+  vi.hoisted(() => ({
+    approvalHandlers: new Map<string, (context: Record<string, any>) => Promise<void>>(),
+    notifications: vi.fn(),
+    requestApproval: vi.fn().mockResolvedValue(undefined),
+    initGroupFilesystem: vi.fn(),
+    writeDestinations: vi.fn(),
+    wakeContainer: vi.fn().mockResolvedValue(undefined),
+  }));
 
 vi.mock('../approvals/index.js', () => ({
   notifyAgent: (...args: unknown[]) => notifications(...args),
@@ -16,7 +18,7 @@ vi.mock('../approvals/index.js', () => ({
   registerApprovalResolvedHandler: vi.fn(),
 }));
 vi.mock('../../group-init.js', () => ({ initGroupFilesystem: (...args: unknown[]) => initGroupFilesystem(...args) }));
-vi.mock('../../container-runner.js', () => ({ wakeContainer: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('../../container-runner.js', () => ({ wakeContainer: (...args: unknown[]) => wakeContainer(...args) }));
 vi.mock('../../session-manager.js', () => ({
   resolveSession: (agentGroupId: string) => ({
     session: { id: `system-${agentGroupId}`, agent_group_id: agentGroupId },
@@ -24,12 +26,21 @@ vi.mock('../../session-manager.js', () => ({
   }),
   writeSessionMessage: vi.fn(),
 }));
+vi.mock('../../db/sessions.js', () => ({
+  getSessionsByAgentGroup: () => [],
+  findSessionByAgentGroup: (agentGroupId: string) => ({ id: `system-${agentGroupId}`, agent_group_id: agentGroupId }),
+}));
 vi.mock('./write-destinations.js', () => ({ writeDestinations: (...args: unknown[]) => writeDestinations(...args) }));
 
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import type { AgentGroup, Session } from '../../types.js';
 import { getLiveRelation } from './relations.js';
-import { requestAgentProvision } from './provisioning.js';
+import {
+  getProvisionedStatus,
+  requestAgentProvision,
+  runProvisionedSmokeTest,
+  wakeProvisionedChild,
+} from './provisioning.js';
 
 const ROOT = 'ag-root';
 const session = { id: 'sess-root', agent_group_id: ROOT } as Session;
@@ -140,5 +151,45 @@ describe('owner-approved autonomous provisioning', () => {
     );
     expect(requestApproval).not.toHaveBeenCalled();
     expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_provision_requests').get()).toMatchObject({ n: 1 });
+  });
+
+  it('exposes only redacted status and runs a fixed smoke fixture for an authorized parent', async () => {
+    await requestAgentProvision(
+      {
+        template_id: 'local-test',
+        display_name: 'Observable',
+        requested_actions: ['activate-child', 'get-status', 'run-smoke-test'],
+      },
+      session,
+    );
+    const request = getDb().prepare('SELECT * FROM agent_provision_requests').get() as Record<string, string>;
+    await approval()({
+      session,
+      payload: { request_id: request.request_id },
+      approval: { approval_id: 'owner-approval' },
+    });
+    const childId = (
+      getDb()
+        .prepare('SELECT provisioned_child_group_id FROM agent_provision_requests WHERE request_id=?')
+        .get(request.request_id) as Record<string, string>
+    ).provisioned_child_group_id;
+    getDb()
+      .prepare(
+        "INSERT INTO container_configs (agent_group_id, provider, model, cli_scope, updated_at) VALUES (?, 'openai-compatible', 'google/gemma-4-12b-qat', 'disabled', ?)",
+      )
+      .run(childId, new Date().toISOString());
+
+    expect(getProvisionedStatus(session, childId)).toMatchObject({
+      ok: true,
+      template_id: 'local-test',
+      provider: 'openai-compatible',
+    });
+    expect(getProvisionedStatus({ ...session, agent_group_id: 'ag-outsider' }, childId)).toMatchObject({ ok: false });
+    expect(await wakeProvisionedChild(session, childId)).toMatchObject({ ok: true });
+    expect(wakeContainer).toHaveBeenCalled();
+    expect(await runProvisionedSmokeTest(session, childId)).toMatchObject({ ok: true, state: 'running' });
+    expect(
+      getDb().prepare('SELECT fixture_id, state FROM agent_smoke_test_results WHERE agent_group_id=?').get(childId),
+    ).toMatchObject({ fixture_id: 'basic-agent-message', state: 'running' });
   });
 });

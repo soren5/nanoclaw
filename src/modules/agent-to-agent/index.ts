@@ -91,7 +91,14 @@ registerDeliveryAction(
   handleProvisionAction,
   unguarded('provisioning handler uses authenticated session and owner approval before materialization'),
 );
-for (const action of ['provision.activate', 'provision.dispatch']) {
+for (const action of [
+  'provision.activate',
+  'provision.dispatch',
+  'provision.get_status',
+  'provision.wake',
+  'provision.smoke',
+  'provision.get_smoke',
+]) {
   registerDeliveryAction(
     action,
     handleProvisionAction,
