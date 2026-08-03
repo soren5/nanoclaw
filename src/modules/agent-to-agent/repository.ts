@@ -1,6 +1,7 @@
 import { notifyAgent } from '../approvals/index.js';
 import {
   createFeatureBranch,
+  mergePullRequest,
   createPullRequest,
   getRepositoryMetadata,
   writeRepositoryFile,
@@ -38,6 +39,8 @@ export async function handleRepositoryAction(content: Record<string, unknown>, s
         String(content.body),
         typeof content.base === 'string' ? content.base : 'main',
       );
+    else if (op === 'repository.merge_pr')
+      result = await mergePullRequest(session.agent_group_id, repository, Number(content.pull_number));
     else throw new Error('Unknown repository operation.');
     notifyAgent(session, `Repository result: ${JSON.stringify({ ok: true, operation: op, result })}`);
   } catch (error) {

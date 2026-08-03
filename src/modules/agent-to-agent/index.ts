@@ -79,6 +79,7 @@ for (const action of [
   'repository.create_branch',
   'repository.write_file',
   'repository.create_pr',
+  'repository.merge_pr',
 ])
   registerDeliveryAction(action, handleRepositoryAction, unguarded('repository handler enforces host grants'));
 registerDeliveryAction(
