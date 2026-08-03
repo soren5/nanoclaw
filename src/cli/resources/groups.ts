@@ -15,6 +15,7 @@ import {
 import { initGroupFilesystem } from '../../group-init.js';
 import { enrollFactoryManagedAgent } from '../../modules/agent-to-agent/factory.js';
 import { issueRootGrant } from '../../modules/agent-to-agent/capabilities.js';
+import { createProject } from '../../modules/agent-to-agent/projects.js';
 import { createAgentFromTemplate } from '../../templates/create-agent.js';
 import { isValidTimezone } from '../../timezone.js';
 import type { AgentGroup, ContainerConfigRow } from '../../types.js';
@@ -292,11 +293,26 @@ registerResource({
         return { enrolled: id, template };
       },
     },
+    'project create': {
+      access: 'approval',
+      hostOnly: true,
+      description:
+        'OWNER-ONLY: create a new host-owned shared Discord project channel. It never takes over an existing channel wiring. ' +
+        'Use --project-id <id> --parent-group-id <requirements-group-id> --platform-id discord:<server-id>:<channel-id>, then grant exact project capabilities to the parent.',
+      handler: async (args) => {
+        const projectId = args.project_id as string;
+        const parentGroupId = args.parent_group_id as string;
+        const platformId = args.platform_id as string;
+        if (!projectId || !parentGroupId || !platformId)
+          throw new Error('--project-id, --parent-group-id, and --platform-id are required');
+        return createProject(projectId, parentGroupId, platformId);
+      },
+    },
     'capability grant-root': {
       access: 'approval',
       hostOnly: true,
       description:
-        'OWNER-ONLY: issue one exact root capability. Use --id <group-id> --resource-type <type> --resource-id <id> --action <action>. Optional constraints: --branch-prefix, --head-prefix, --descendant-agent-group-id.',
+        'OWNER-ONLY: issue one exact root capability. Use --id <group-id> --resource-type <type> --resource-id <id> --action <action>. Optional constraints: --branch-prefix, --head-prefix, --descendant-agent-group-id, --channel-type, --platform-id.',
       handler: async (args) => {
         const id = args.id as string;
         const resourceType = args.resource_type as string;
@@ -307,10 +323,14 @@ registerResource({
         const branchPrefix = args.branch_prefix as string | undefined;
         const headPrefix = args.head_prefix as string | undefined;
         const descendantAgentGroupId = args.descendant_agent_group_id as string | undefined;
+        const channelType = args.channel_type as string | undefined;
+        const platformId = args.platform_id as string | undefined;
         const constraints: Record<string, string> = {};
         if (branchPrefix) constraints.branch_prefix = branchPrefix;
         if (headPrefix) constraints.head_prefix = headPrefix;
         if (descendantAgentGroupId) constraints.descendant_agent_group_id = descendantAgentGroupId;
+        if (channelType) constraints.channel_type = channelType;
+        if (platformId) constraints.platform_id = platformId;
         const grantId = issueRootGrant(id, { resourceType, resourceId, action, constraints }, 'operator:ncl');
         return {
           granted: true,

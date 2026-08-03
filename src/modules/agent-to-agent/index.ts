@@ -28,6 +28,7 @@ import { createAgent, requestCreateAgentHold, validateCreateAgent } from './crea
 import { handleFactoryAction } from './factory.js';
 import { handleRepositoryAction } from './repository.js';
 import { handleDispatchChild } from './dispatch.js';
+import { handleProjectAction } from './projects.js';
 import { unguarded } from '../../guard/index.js';
 import { agentsCreate } from './guard.js';
 import { applyA2aMessageGate } from './message-gate.js';
@@ -84,3 +85,17 @@ registerDeliveryAction(
   handleDispatchChild,
   unguarded('dispatch handler enforces host relation grant'),
 );
+for (const action of [
+  'project.create_child',
+  'project.dispatch_child',
+  'project.wire_descendant',
+  'project.remove_descendant',
+  'project.list_agents',
+  'project.get_status',
+]) {
+  registerDeliveryAction(
+    action,
+    handleProjectAction,
+    unguarded('project handler enforces host capability and project-relation checks'),
+  );
+}

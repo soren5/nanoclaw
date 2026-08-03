@@ -33,6 +33,7 @@ import { log } from './log.js';
 import { resolveSession, writeSessionMessage, writeOutboundDirect } from './session-manager.js';
 import { wakeContainer } from './container-runner.js';
 import { getSession } from './db/sessions.js';
+import { resolveProjectRecipient } from './modules/agent-to-agent/projects.js';
 import type { AgentGroup, MessagingGroup, MessagingGroupAgent } from './types.js';
 import type { InboundEvent } from './channels/adapter.js';
 
@@ -298,6 +299,17 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
   const parsed = safeParseContent(event.message.content);
   const messageText = parsed.text ?? '';
 
+  // A host-owned project channel has exactly one ordinary wiring: its parent.
+  // An exact `@alias` (or an already-bound thread) selects a child without
+  // adding that child to the messaging-group fan-out table.  We retain the
+  // parent wiring's sender and thread policies, but substitute only the
+  // delivery principal.  Thus an unaddressed message still reaches one parent
+  // exactly once, while a child can never receive ambient channel traffic.
+  const projectRecipient = resolveProjectRecipient(mg.id, messageText, event.threadId ?? null);
+  const deliveryAgents: MessagingGroupAgent[] = projectRecipient
+    ? agents.slice(0, 1).map((agent) => ({ ...agent, agent_group_id: projectRecipient }))
+    : agents;
+
   // Per-wiring thread policy inputs, resolved once per event. Each wiring's
   // threads override (NULL = inherit) resolves against the channel's declared
   // defaults, hard-bounded by the live adapter's raw capability. Undeclared
@@ -310,7 +322,7 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
   let accumulatedCount = 0;
   let subscribed = false;
 
-  for (const agent of agents) {
+  for (const agent of deliveryAgents) {
     const agentGroup = getAgentGroup(agent.agent_group_id);
     if (!agentGroup) continue;
 
