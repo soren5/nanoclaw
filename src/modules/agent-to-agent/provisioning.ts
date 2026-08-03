@@ -755,6 +755,9 @@ export async function removeProvisionedChild(parent: Session, childId: string): 
   if (!descendants.length) return { ok: false, error: 'Child is not live.' };
   const ids = descendants.map((row) => row.id);
   const placeholders = ids.map(() => '?').join(',');
+  const singletonMessagingGroups = getDb()
+    .prepare(`SELECT DISTINCT messaging_group_id FROM messaging_group_agents WHERE agent_group_id IN (${placeholders})`)
+    .all(...ids) as Array<{ messaging_group_id: string }>;
   getDb().transaction(() => {
     removeRelationSubtree(parent.agent_group_id, childId);
     const removedAt = now();
@@ -773,6 +776,18 @@ export async function removeProvisionedChild(parent: Session, childId: string): 
          WHERE agent_group_id IN (${placeholders}) OR (target_type='agent' AND target_id IN (${placeholders}))`,
       )
       .run(...ids, ...ids);
+    getDb()
+      .prepare(`DELETE FROM messaging_group_agents WHERE agent_group_id IN (${placeholders})`)
+      .run(...ids);
+    // Only a singleton child is ever an ordinary responder created by this
+    // provisioning path. A project report/alias has no messaging-group-agent
+    // row, so shared project channels cannot be removed here.
+    for (const group of singletonMessagingGroups) {
+      const remaining = getDb()
+        .prepare('SELECT COUNT(*) AS n FROM messaging_group_agents WHERE messaging_group_id=?')
+        .get(group.messaging_group_id) as { n: number };
+      if (remaining.n === 0) getDb().prepare('DELETE FROM messaging_groups WHERE id=?').run(group.messaging_group_id);
+    }
     getDb()
       .prepare(
         `UPDATE project_agents SET removed_at=? WHERE agent_group_id IN (${placeholders}) AND removed_at IS NULL`,

@@ -174,7 +174,7 @@ describe('owner-approved autonomous provisioning', () => {
       {
         template_id: 'reviewer',
         display_name: 'Review singleton',
-        requested_actions: ['get-status'],
+        requested_actions: ['get-status', 'remove-child'],
         channel_binding: { channel_type: 'discord', platform_id: 'discord:123456:654321', mode: 'singleton' },
       },
       session,
@@ -194,6 +194,10 @@ describe('owner-approved autonomous provisioning', () => {
     expect(
       getDb().prepare('SELECT COUNT(*) AS n FROM messaging_group_agents WHERE agent_group_id=?').get(childId),
     ).toMatchObject({ n: 1 });
+    await expect(removeProvisionedChild(session, childId)).resolves.toMatchObject({ ok: true });
+    expect(
+      getDb().prepare('SELECT COUNT(*) AS n FROM messaging_groups WHERE platform_id=?').get('discord:123456:654321'),
+    ).toMatchObject({ n: 0 });
   });
 
   it('adds a project child as a report-only project member without creating another responder', async () => {
