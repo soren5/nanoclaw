@@ -11,7 +11,7 @@ import type { AgentProvider, AgentQuery, ProviderEvent, ProviderExchange, Provid
 // The host injects this fixed, non-secret endpoint only for this provider.
 // Keep the model list narrow: embedding models cannot produce chat completions,
 // and agents cannot redirect requests to arbitrary hosts.
-const BASE_URL = 'http://host.docker.internal:1234/v1';
+const BASE_URL = 'http://local-model.bridge:1234/v1';
 const ALLOWED_MODELS = new Set(['google/gemma-4-12b-qat', 'qwen/qwen3.6-27b']);
 // Verified as loadable on this install; the larger Qwen model remains
 // allowlisted but requires the owner to make sufficient LM Studio resources

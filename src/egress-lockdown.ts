@@ -9,13 +9,24 @@
  */
 import { execFileSync } from 'child_process';
 
-import { EGRESS_LOCKDOWN, EGRESS_NETWORK, ONECLI_GATEWAY_CONTAINER } from './config.js';
-import { CONTAINER_RUNTIME_BIN } from './container-runtime.js';
+import { CONTAINER_IMAGE, EGRESS_LOCKDOWN, EGRESS_NETWORK, ONECLI_GATEWAY_CONTAINER } from './config.js';
+import { CONTAINER_RUNTIME_BIN, hostGatewayArgs } from './container-runtime.js';
 import { log } from './log.js';
 
 // Perimeter knobs (locked-down network, gateway container, on/off flag) are read
 // via config.ts so they honor .env under the shipped service, not just process.env.
 export { EGRESS_NETWORK };
+export const LOCAL_MODEL_BRIDGE_CONTAINER = 'nanoclaw-local-model-bridge';
+export const LOCAL_MODEL_BRIDGE_ALIAS = 'local-model.bridge';
+const LOCAL_MODEL_BRIDGE_SCRIPT = String.raw`
+const http=require('http');
+const allowed=new Set(['google/gemma-4-12b-qat','qwen/qwen3.6-27b']);
+const upstream={hostname:'host.docker.internal',port:1234};
+http.createServer((req,res)=>{
+  if(req.method==='GET'&&req.url==='/v1/models') return http.get({...upstream,path:'/v1/models'},r=>{res.writeHead(r.statusCode||502,r.headers);r.pipe(res)}).on('error',()=>res.writeHead(502).end());
+  if(req.method!=='POST'||req.url!=='/v1/chat/completions') return res.writeHead(403).end('fixed local-model bridge');
+  let body='';req.on('data',c=>{body+=c;if(body.length>1048576)req.destroy()});req.on('end',()=>{let p;try{p=JSON.parse(body)}catch{return res.writeHead(400).end('invalid json')};if(!allowed.has(p.model))return res.writeHead(403).end('model denied');const u=http.request({...upstream,path:'/v1/chat/completions',method:'POST',headers:{'content-type':'application/json','content-length':Buffer.byteLength(body)}},r=>{res.writeHead(r.statusCode||502,r.headers);r.pipe(res)});u.on('error',()=>res.writeHead(502).end());u.end(body)})
+}).listen(1234,'0.0.0.0');`;
 
 /** Raised when lockdown is requested but can't be established. */
 export class EgressLockdownError extends Error {
@@ -49,6 +60,69 @@ function gatewayAttached(): boolean {
     return out.split(/\s+/).includes(ONECLI_GATEWAY_CONTAINER);
   } catch {
     return false;
+  }
+}
+
+function containerAttached(container: string): boolean {
+  try {
+    const out = execFileSync(
+      CONTAINER_RUNTIME_BIN,
+      ['network', 'inspect', EGRESS_NETWORK, '--format', '{{range .Containers}}{{.Name}} {{end}}'],
+      { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8', timeout: 15000 },
+    );
+    return out.split(/\s+/).includes(container);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Starts the fixed local-model sidecar and connects it to the isolated agent
+ * network. The sidecar has no mounts, credentials, or configurable upstream;
+ * its only upstream is LM Studio on the host and its only allowed API surface
+ * is models plus completions for the checked-in model allowlist.
+ */
+export function ensureLocalModelBridge(): void {
+  // Local-model agents always use the internal network, even if general egress
+  // lockdown is disabled, so their inference path remains isolated.
+  if (
+    !dockerOk(['network', 'inspect', EGRESS_NETWORK]) &&
+    !dockerOk(['network', 'create', '--internal', EGRESS_NETWORK])
+  )
+    throw new EgressLockdownError(
+      `the "${EGRESS_NETWORK}" internal network could not be created for the local-model bridge`,
+    );
+  if (!dockerOk(['container', 'inspect', LOCAL_MODEL_BRIDGE_CONTAINER])) {
+    const args = [
+      'run',
+      '--detach',
+      '--rm',
+      '--name',
+      LOCAL_MODEL_BRIDGE_CONTAINER,
+      '--network',
+      'bridge',
+      '--label',
+      'nanoclaw.local-model-bridge=true',
+      ...hostGatewayArgs(),
+      CONTAINER_IMAGE,
+      'node',
+      '-e',
+      LOCAL_MODEL_BRIDGE_SCRIPT,
+    ];
+    if (!dockerOk(args)) throw new EgressLockdownError('the fixed local-model bridge could not be started');
+  }
+  if (!containerAttached(LOCAL_MODEL_BRIDGE_CONTAINER)) {
+    if (
+      !dockerOk([
+        'network',
+        'connect',
+        '--alias',
+        LOCAL_MODEL_BRIDGE_ALIAS,
+        EGRESS_NETWORK,
+        LOCAL_MODEL_BRIDGE_CONTAINER,
+      ])
+    )
+      throw new EgressLockdownError('the fixed local-model bridge could not be connected to the isolated network');
   }
 }
 
