@@ -30,6 +30,7 @@ vi.mock('../../db/sessions.js', () => ({
   getSessionsByAgentGroup: () => [],
   findSessionByAgentGroup: (agentGroupId: string) => ({ id: `system-${agentGroupId}`, agent_group_id: agentGroupId }),
 }));
+vi.mock('./local-model-health.js', () => ({ probeLocalModel: vi.fn().mockResolvedValue({ ok: true }) }));
 vi.mock('./write-destinations.js', () => ({ writeDestinations: (...args: unknown[]) => writeDestinations(...args) }));
 
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';

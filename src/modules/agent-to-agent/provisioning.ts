@@ -22,6 +22,7 @@ import { delegateGrant, findEffectiveGrant, issueRootGrant } from './capabilitie
 import { createDestination, getDestinationByName, normalizeName } from './db/agent-destinations.js';
 import { createRelation, getLiveRelation } from './relations.js';
 import { writeDestinations } from './write-destinations.js';
+import { probeLocalModel } from './local-model-health.js';
 import type { AgentGroup, Session } from '../../types.js';
 
 const DISCORD = /^discord:([1-9][0-9]{4,24}):([1-9][0-9]{4,24})$/;
@@ -293,12 +294,16 @@ export async function requestAgentProvision(content: Record<string, unknown>, se
   });
 }
 
-function materialize(request: ProvisionRow, session: Session, approvalId: string): string {
+async function materialize(request: ProvisionRow, session: Session, approvalId: string): Promise<string> {
   const template = getAgentTemplate(request.template_id);
   if (!template || templateRevision(template) !== request.template_revision)
     throw new Error('Template is unavailable or changed since approval.');
   const parent = getAgentGroup(request.parent_agent_group_id);
   if (!parent) throw new Error('Provisioning parent no longer exists.');
+  if (template.provider === 'openai-compatible') {
+    const health = await probeLocalModel(template.allowedModels[0]);
+    if (!health.ok) throw new Error(`Local model backend is unhealthy: ${health.category}.`);
+  }
   const folder = parentFolder(request.normalized_name);
   const groupId = `ag-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const createdAt = now();
@@ -440,7 +445,7 @@ registerApprovalHandler('agent_provision', async ({ session, payload, approval }
   }
   if (request.state !== 'pending') return;
   try {
-    const childId = materialize(request, session, approval.approval_id);
+    const childId = await materialize(request, session, approval.approval_id);
     audit(requestId, session.agent_group_id, 'provision.materialize', 'allowed', payload);
     answer(session, {
       ok: true,

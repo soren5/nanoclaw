@@ -23,7 +23,7 @@ const http=require('http');
 const allowed=new Set(['google/gemma-4-12b-qat','qwen/qwen3.6-27b']);
 const upstream={hostname:'host.docker.internal',port:1234};
 http.createServer((req,res)=>{
-  if(req.method==='GET'&&req.url==='/v1/models') return http.get({...upstream,path:'/v1/models'},r=>{res.writeHead(r.statusCode||502,r.headers);r.pipe(res)}).on('error',()=>res.writeHead(502).end());
+  if(req.method==='GET'&&req.url==='/v1/models') return http.get({...upstream,path:'/v1/models'},r=>{let data='';r.on('data',c=>data+=c);r.on('end',()=>{try{const p=JSON.parse(data);p.data=Array.isArray(p.data)?p.data.filter(m=>allowed.has(m.id)):[];res.writeHead(r.statusCode||502,{'content-type':'application/json'}).end(JSON.stringify(p))}catch{res.writeHead(502).end()}})}).on('error',()=>res.writeHead(502).end());
   if(req.method!=='POST'||req.url!=='/v1/chat/completions') return res.writeHead(403).end('fixed local-model bridge');
   let body='';req.on('data',c=>{body+=c;if(body.length>1048576)req.destroy()});req.on('end',()=>{let p;try{p=JSON.parse(body)}catch{return res.writeHead(400).end('invalid json')};if(!allowed.has(p.model))return res.writeHead(403).end('model denied');const u=http.request({...upstream,path:'/v1/chat/completions',method:'POST',headers:{'content-type':'application/json','content-length':Buffer.byteLength(body)}},r=>{res.writeHead(r.statusCode||502,r.headers);r.pipe(res)});u.on('error',()=>res.writeHead(502).end());u.end(body)})
 }).listen(1234,'0.0.0.0');`;
@@ -76,6 +76,25 @@ function containerAttached(container: string): boolean {
   }
 }
 
+function bridgeOwned(): boolean {
+  try {
+    const out = execFileSync(
+      CONTAINER_RUNTIME_BIN,
+      [
+        'container',
+        'inspect',
+        '--format',
+        '{{index .Config.Labels "nanoclaw.local-model-bridge"}}',
+        LOCAL_MODEL_BRIDGE_CONTAINER,
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8', timeout: 15000 },
+    );
+    return out.trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Starts the fixed local-model sidecar and connects it to the isolated agent
  * network. The sidecar has no mounts, credentials, or configurable upstream;
@@ -92,7 +111,13 @@ export function ensureLocalModelBridge(): void {
     throw new EgressLockdownError(
       `the "${EGRESS_NETWORK}" internal network could not be created for the local-model bridge`,
     );
-  if (!dockerOk(['container', 'inspect', LOCAL_MODEL_BRIDGE_CONTAINER])) {
+  const bridgeExists = dockerOk(['container', 'inspect', LOCAL_MODEL_BRIDGE_CONTAINER]);
+  if (bridgeExists && !bridgeOwned()) {
+    throw new EgressLockdownError(
+      `the existing "${LOCAL_MODEL_BRIDGE_CONTAINER}" container is not the NanoClaw fixed local-model bridge`,
+    );
+  }
+  if (!bridgeExists) {
     const args = [
       'run',
       '--detach',
@@ -104,8 +129,9 @@ export function ensureLocalModelBridge(): void {
       '--label',
       'nanoclaw.local-model-bridge=true',
       ...hostGatewayArgs(),
-      CONTAINER_IMAGE,
+      '--entrypoint',
       'node',
+      CONTAINER_IMAGE,
       '-e',
       LOCAL_MODEL_BRIDGE_SCRIPT,
     ];
