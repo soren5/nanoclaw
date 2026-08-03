@@ -26,6 +26,8 @@ import { notifyAgent, registerApprovalHandler } from '../approvals/index.js';
 import { A2A_MESSAGE_GATE_ACTION } from './agent-route.js';
 import { createAgent, requestCreateAgentHold, validateCreateAgent } from './create-agent.js';
 import { handleFactoryAction } from './factory.js';
+import { handleRepositoryAction } from './repository.js';
+import { handleDispatchChild } from './dispatch.js';
 import { unguarded } from '../../guard/index.js';
 import { agentsCreate } from './guard.js';
 import { applyA2aMessageGate } from './message-gate.js';
@@ -68,3 +70,15 @@ registerDeliveryAction(
 );
 
 registerApprovalHandler(A2A_MESSAGE_GATE_ACTION, applyA2aMessageGate);
+for (const action of [
+  'repository.get_metadata',
+  'repository.create_branch',
+  'repository.write_file',
+  'repository.create_pr',
+])
+  registerDeliveryAction(action, handleRepositoryAction, unguarded('repository handler enforces host grants'));
+registerDeliveryAction(
+  'factory.dispatch_child',
+  handleDispatchChild,
+  unguarded('dispatch handler enforces host relation grant'),
+);

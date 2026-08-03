@@ -138,6 +138,7 @@ export function formatMessages(messages: MessageInRow[]): string {
   // Group by kind
   const chatMessages = messages.filter((m) => m.kind === 'chat' || m.kind === 'chat-sdk');
   const taskMessages = messages.filter((m) => m.kind === 'task');
+  const agentMessages = messages.filter((m) => m.kind === 'agent');
   const webhookMessages = messages.filter((m) => m.kind === 'webhook');
   const systemMessages = messages.filter((m) => m.kind === 'system');
 
@@ -149,6 +150,9 @@ export function formatMessages(messages: MessageInRow[]): string {
   if (taskMessages.length > 0) {
     parts.push(...taskMessages.map(formatTaskMessage));
   }
+  if (agentMessages.length > 0) {
+    parts.push(...agentMessages.map(formatAgentMessage));
+  }
   if (webhookMessages.length > 0) {
     parts.push(...webhookMessages.map(formatWebhookMessage));
   }
@@ -157,6 +161,13 @@ export function formatMessages(messages: MessageInRow[]): string {
   }
 
   return header + parts.join('\n\n');
+}
+
+/** Host-dispatched/a2a messages are plain text, not channel JSON envelopes. */
+function formatAgentMessage(msg: MessageInRow): string {
+  const from = originAttr(msg);
+  const time = formatLocalTime(msg.timestamp, TIMEZONE);
+  return `<agent_message${from} time="${escapeXml(time)}">${escapeXml(msg.content)}</agent_message>`;
 }
 
 function formatChatMessages(messages: MessageInRow[]): string {

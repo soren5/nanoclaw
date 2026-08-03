@@ -17,6 +17,7 @@ import { startHostSweep, stopHostSweep } from './host-sweep.js';
 import { routeInbound } from './router.js';
 import { log } from './log.js';
 import { enforceUpgradeTripwire } from './upgrade-state.js';
+import { startUsageReaderBridge, stopUsageReaderBridge } from './usage-reader-bridge.js';
 
 // Response + shutdown registries live in response-registry.ts to break the
 // circular import cycle: src/index.ts imports src/modules/index.js for side
@@ -158,6 +159,15 @@ async function main(): Promise<void> {
   // 7. Start the `ncl` CLI socket server (data/ncl.sock).
   await startCliServer();
 
+  // 8. Host-only, fixed-function bridge to the separately authorized usage
+  // reader. A failure leaves NanoClaw running; Codex usage jobs fail closed
+  // with the bridge error rather than silently using aggregate account data.
+  try {
+    await startUsageReaderBridge();
+  } catch (err) {
+    log.error('Usage reader bridge did not start', { err });
+  }
+
   log.info('NanoClaw running');
 }
 
@@ -174,6 +184,7 @@ async function shutdown(signal: string): Promise<void> {
   stopDeliveryPolls();
   stopHostSweep();
   await stopCliServer();
+  await stopUsageReaderBridge().catch((err) => log.error('Usage reader bridge shutdown failed', { err }));
   try {
     await teardownChannelAdapters();
   } finally {

@@ -29,6 +29,10 @@ import { getMessagePolicy } from './db/agent-message-policies.js';
  * consult site guarantees its catalog entry is registered — without a cycle.
  */
 export const A2A_MESSAGE_GATE_ACTION = 'a2a_message_gate';
+// Owner-authorized bounded factory: Copilot may create only fresh local-model
+// children. It cannot use this exception to alter mounts, credentials,
+// providers, packages, deployment, or any existing agent's permissions.
+const COPILOT_AGENT_FACTORY_GROUP_ID = 'ag-2368054c-2186-47cd-9ebe-4d4868176377';
 
 export const agentsCreate = defineGuardedAction({
   action: 'agents.create',
@@ -48,6 +52,13 @@ export const agentsCreate = defineGuardedAction({
   },
   decide: (input) => {
     if (input.actor.kind !== 'agent') return DENY('create_agent is a container-originated action.');
+    if (
+      input.actor.agentGroupId === COPILOT_AGENT_FACTORY_GROUP_ID &&
+      input.payload.provider === 'openai-compatible' &&
+      typeof input.payload.model === 'string'
+    ) {
+      return ALLOW('owner-authorized Copilot local-agent factory');
+    }
     if (input.payload.provider === 'openai-compatible') {
       return HOLD('local-model agent creation requires explicit admin approval');
     }

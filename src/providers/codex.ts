@@ -34,6 +34,7 @@ import { getAgentGroup } from '../db/agent-groups.js';
 import { materializeTemplateSkills } from '../group-skills.js';
 import { composeGroupAgentsMd } from './codex-agents-md.js';
 import { registerProviderContainerConfig } from './provider-container-registry.js';
+import { USAGE_READER_BRIDGE_URL } from '../usage-reader-bridge.js';
 
 registerProviderContainerConfig(
   'codex',
@@ -86,7 +87,10 @@ registerProviderContainerConfig(
       mounts.push({ hostPath: agentsDir, containerPath: '/home/node/.agents', readonly: true });
     }
 
-    return { mounts };
+    // This is a fixed action endpoint, not a host shell. The runner can only
+    // request a usage snapshot and the host bridge always invokes one exact,
+    // separately Accessibility-authorized helper binary.
+    return { mounts, env: { NANOCLAW_USAGE_READER_BRIDGE_URL: USAGE_READER_BRIDGE_URL } };
   },
   { providesAgentSurfaces: true },
 );

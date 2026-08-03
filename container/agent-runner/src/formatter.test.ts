@@ -62,6 +62,17 @@ describe('context timezone header', () => {
   });
 });
 
+describe('agent dispatch messages', () => {
+  it('renders plain-text parent dispatches instead of dropping them', () => {
+    getInboundDb()
+      .prepare(`INSERT INTO messages_in (id, kind, timestamp, status, content) VALUES (?, ?, ?, 'pending', ?)`)
+      .run('dispatch-1', 'agent', new Date().toISOString(), 'create the allowed branch');
+    const result = formatMessages(getPendingMessages());
+    expect(result).toContain('<agent_message');
+    expect(result).toContain('create the allowed branch');
+  });
+});
+
 describe('task prompt compatibility', () => {
   it('strips the generated #2981 delivery suffix without mutating stored data', () => {
     const prompt =

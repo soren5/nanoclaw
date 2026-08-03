@@ -23,6 +23,7 @@ afterEach(() => {
   delete process.env.NANOCLAW_CODEX_USAGE_COMMAND_MODE;
   delete process.env.NANOCLAW_CODEX_USAGE_READER_COMMAND_JSON;
   delete process.env.NANOCLAW_USAGE_READER_COMMAND_JSON;
+  delete process.env.NANOCLAW_USAGE_READER_BRIDGE_URL;
   delete process.env.FAKE_CODEX_USAGE_COUNTER;
   closeSessionDb();
 });
@@ -196,7 +197,7 @@ rl.on('line', (line) => {
     expect(text).not.toContain('dailyUsageBuckets');
   });
 
-  it('formats no measurable usage when lifetime tokens do not change', () => {
+  it('reports an unavailable usage source instead of a false zero', () => {
     const text = formatUsageDelta({
       job_id: 'job-1',
       pre_path: '/pre.json',
@@ -206,7 +207,7 @@ rl.on('line', (line) => {
       unavailable_reason: 'Codex app-server usage output did not contain comparable numeric JSON fields',
     });
 
-    expect(text).toContain('No measurable Codex token delta detected');
+    expect(text).toContain('Usage unavailable: Codex app-server usage output did not contain comparable numeric JSON fields');
     expect(text).toContain('/pre.json');
     expect(text).toContain('/post.json');
   });

@@ -14,6 +14,7 @@ import {
 } from '../../db/container-configs.js';
 import { initGroupFilesystem } from '../../group-init.js';
 import { enrollFactoryManagedAgent } from '../../modules/agent-to-agent/factory.js';
+import { issueRootGrant } from '../../modules/agent-to-agent/capabilities.js';
 import { createAgentFromTemplate } from '../../templates/create-agent.js';
 import { isValidTimezone } from '../../timezone.js';
 import type { AgentGroup, ContainerConfigRow } from '../../types.js';
@@ -289,6 +290,36 @@ registerResource({
         if (!id || !template) throw new Error('--id and --template are required');
         enrollFactoryManagedAgent(id, template);
         return { enrolled: id, template };
+      },
+    },
+    'capability grant-root': {
+      access: 'approval',
+      hostOnly: true,
+      description:
+        'OWNER-ONLY: issue one exact root capability. Use --id <group-id> --resource-type <type> --resource-id <id> --action <action>.',
+      handler: async (args) => {
+        const id = args.id as string;
+        const resourceType = args.resource_type as string;
+        const resourceId = args.resource_id as string;
+        const action = args.action as string;
+        if (!id || !resourceType || !resourceId || !action)
+          throw new Error('--id, --resource-type, --resource-id, and --action are required');
+        const branchPrefix = args.branch_prefix as string | undefined;
+        const headPrefix = args.head_prefix as string | undefined;
+        const constraints = branchPrefix
+          ? { branch_prefix: branchPrefix }
+          : headPrefix
+            ? { head_prefix: headPrefix }
+            : undefined;
+        const grantId = issueRootGrant(id, { resourceType, resourceId, action, constraints }, 'operator:ncl');
+        return {
+          granted: true,
+          grant_id: grantId,
+          subject: id,
+          resource_type: resourceType,
+          resource_id: resourceId,
+          action,
+        };
       },
     },
     'config update': {
