@@ -7,6 +7,29 @@ import {
   writeRepositoryFile,
 } from '../../github-app-broker.js';
 import type { Session } from '../../types.js';
+
+function audit(
+  session: Session,
+  repository: string,
+  operation: string,
+  outcome: 'allowed' | 'denied',
+  request: unknown,
+): void {
+  getDb()
+    .prepare(
+      `INSERT INTO repository_audit_events
+       (created_at, caller_group_id, repository_id, operation, outcome, request_hash)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      new Date().toISOString(),
+      session.agent_group_id,
+      repository,
+      operation,
+      outcome,
+      crypto.createHash('sha256').update(JSON.stringify(request)).digest('hex'),
+    );
+}
 export async function handleRepositoryAction(content: Record<string, unknown>, session: Session): Promise<void> {
   const op = String(content.action ?? '');
   const repository = String(content.repository ?? '');
@@ -42,11 +65,16 @@ export async function handleRepositoryAction(content: Record<string, unknown>, s
     else if (op === 'repository.merge_pr')
       result = await mergePullRequest(session.agent_group_id, repository, Number(content.pull_number));
     else throw new Error('Unknown repository operation.');
+    audit(session, repository, op, 'allowed', content);
     notifyAgent(session, `Repository result: ${JSON.stringify({ ok: true, operation: op, result })}`);
   } catch (error) {
+    audit(session, repository, op, 'denied', content);
     notifyAgent(
       session,
       `Repository result: ${JSON.stringify({ ok: false, operation: op, error: error instanceof Error ? error.message : String(error) })}`,
     );
   }
 }
+import crypto from 'crypto';
+
+import { getDb } from '../../db/connection.js';
