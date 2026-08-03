@@ -752,6 +752,14 @@ export async function runProvisionedSmokeTest(parent: Session, childId: string):
   const template = contract && getAgentTemplate(contract.template_id);
   const fixture = template && SMOKE_FIXTURES[template.smokeTestId];
   if (!contract || !template || !fixture) return { ok: false, error: 'Child smoke fixture is unavailable.' };
+  if (template.provider === 'openai-compatible') {
+    const health = await probeLocalModel(template.allowedModels[0]);
+    if (!health.ok) {
+      lifecycle(childId, 'backend_unhealthy', { category: health.category, operation: 'provision.smoke' });
+      audit(contract.request_id, parent.agent_group_id, 'provision.smoke', 'denied', { category: health.category });
+      return { ok: false, error: 'Local model backend is unhealthy.', backend_health: health.category };
+    }
+  }
   const childSession = findSessionByAgentGroup(childId);
   if (!childSession) return { ok: false, error: 'Child has no provisioned private session.' };
   const smokeTestId = `smoke-${crypto.randomUUID()}`;
