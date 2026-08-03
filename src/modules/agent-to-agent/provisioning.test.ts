@@ -1,0 +1,144 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { approvalHandlers, notifications, requestApproval, initGroupFilesystem, writeDestinations } = vi.hoisted(() => ({
+  approvalHandlers: new Map<string, (context: Record<string, any>) => Promise<void>>(),
+  notifications: vi.fn(),
+  requestApproval: vi.fn().mockResolvedValue(undefined),
+  initGroupFilesystem: vi.fn(),
+  writeDestinations: vi.fn(),
+}));
+
+vi.mock('../approvals/index.js', () => ({
+  notifyAgent: (...args: unknown[]) => notifications(...args),
+  requestApproval: (...args: unknown[]) => requestApproval(...args),
+  registerApprovalHandler: (action: string, handler: (context: Record<string, any>) => Promise<void>) =>
+    approvalHandlers.set(action, handler),
+  registerApprovalResolvedHandler: vi.fn(),
+}));
+vi.mock('../../group-init.js', () => ({ initGroupFilesystem: (...args: unknown[]) => initGroupFilesystem(...args) }));
+vi.mock('../../container-runner.js', () => ({ wakeContainer: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('../../session-manager.js', () => ({
+  resolveSession: (agentGroupId: string) => ({
+    session: { id: `system-${agentGroupId}`, agent_group_id: agentGroupId },
+    created: true,
+  }),
+  writeSessionMessage: vi.fn(),
+}));
+vi.mock('./write-destinations.js', () => ({ writeDestinations: (...args: unknown[]) => writeDestinations(...args) }));
+
+import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
+import type { AgentGroup, Session } from '../../types.js';
+import { getLiveRelation } from './relations.js';
+import { requestAgentProvision } from './provisioning.js';
+
+const ROOT = 'ag-root';
+const session = { id: 'sess-root', agent_group_id: ROOT } as Session;
+const group = (id: string): AgentGroup => ({
+  id,
+  name: id,
+  folder: id,
+  agent_provider: null,
+  created_at: new Date().toISOString(),
+});
+const approval = () => approvalHandlers.get('agent_provision')!;
+
+describe('owner-approved autonomous provisioning', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    runMigrations(initTestDb());
+    createAgentGroup(group(ROOT));
+  });
+  afterEach(closeDb);
+
+  it('holds a bounded request, then atomically materializes its relation, destinations, and exact grants', async () => {
+    await requestAgentProvision(
+      { template_id: 'local-test', display_name: 'API Tests', requested_actions: ['activate-child', 'dispatch-child'] },
+      session,
+    );
+    const request = getDb().prepare('SELECT * FROM agent_provision_requests').get() as Record<string, string>;
+    expect(request).toMatchObject({ parent_agent_group_id: ROOT, state: 'pending', template_id: 'local-test' });
+    expect(requestApproval).toHaveBeenCalledOnce();
+
+    await approval()({
+      session,
+      payload: { request_id: request.request_id },
+      approval: { approval_id: 'owner-approval' },
+    });
+    const materialized = getDb()
+      .prepare('SELECT * FROM agent_provision_requests WHERE request_id=?')
+      .get(request.request_id) as Record<string, string>;
+    const childId = materialized.provisioned_child_group_id;
+    expect(materialized).toMatchObject({
+      state: 'provisioned',
+      owner_approval_id: 'owner-approval',
+      projection_state: 'ready',
+    });
+    expect(getLiveRelation(childId)).toMatchObject({
+      parent_agent_group_id: ROOT,
+      created_by_provision_request_id: request.request_id,
+    });
+    expect(
+      getDb().prepare('SELECT COUNT(*) AS n FROM agent_destinations WHERE agent_group_id IN (?, ?)').get(ROOT, childId),
+    ).toMatchObject({ n: 2 });
+    expect(
+      getDb()
+        .prepare(
+          'SELECT COUNT(*) AS n FROM capability_grants WHERE subject_agent_group_id=? AND resource_id=? AND revoked_at IS NULL',
+        )
+        .get(ROOT, childId),
+    ).toMatchObject({ n: 2 });
+
+    // Approval replay returns the original child rather than creating another.
+    await approval()({
+      session,
+      payload: { request_id: request.request_id },
+      approval: { approval_id: 'owner-approval' },
+    });
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_groups').get()).toMatchObject({ n: 2 });
+  });
+
+  it('does not create a usable child when materialization fails', async () => {
+    await requestAgentProvision(
+      { template_id: 'local-test', display_name: 'Broken', requested_actions: ['activate-child'] },
+      session,
+    );
+    const request = getDb().prepare('SELECT * FROM agent_provision_requests').get() as Record<string, string>;
+    initGroupFilesystem.mockImplementationOnce(() => {
+      throw new Error('simulated filesystem failure');
+    });
+
+    await approval()({
+      session,
+      payload: { request_id: request.request_id },
+      approval: { approval_id: 'owner-approval' },
+    });
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_groups').get()).toMatchObject({ n: 1 });
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_relations').get()).toMatchObject({ n: 0 });
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM capability_grants').get()).toMatchObject({ n: 0 });
+    expect(
+      getDb()
+        .prepare('SELECT state, failure_category FROM agent_provision_requests WHERE request_id=?')
+        .get(request.request_id),
+    ).toMatchObject({ state: 'failed', failure_category: 'materialization_failed' });
+  });
+
+  it('denies a provisioned descendant that tries to exceed its frozen template ceiling', async () => {
+    createAgentGroup(group('ag-api'));
+    getDb()
+      .prepare(
+        "INSERT INTO agent_relations (child_agent_group_id, parent_agent_group_id, root_agent_group_id, project_id, depth, created_by_provision_request_id, created_at) VALUES ('ag-api', ?, ?, NULL, 1, NULL, ?)",
+      )
+      .run(ROOT, ROOT, new Date().toISOString());
+    getDb()
+      .prepare(
+        "INSERT INTO agent_provision_requests (request_id, parent_agent_group_id, project_id, template_id, template_revision, display_name, normalized_name, requested_actions_json, instruction_overlay, repository_id, channel_type, platform_id, channel_mode, state, provisioned_child_group_id, created_at) VALUES ('parent-contract', ?, NULL, 'api', 'test', 'API', 'api', '[]', '', NULL, NULL, NULL, NULL, 'provisioned', 'ag-api', ?)",
+      )
+      .run(ROOT, new Date().toISOString());
+    await requestAgentProvision(
+      { template_id: 'local-test', display_name: 'Too Broad', requested_actions: ['list-agents'] },
+      { ...session, agent_group_id: 'ag-api' },
+    );
+    expect(requestApproval).not.toHaveBeenCalled();
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_provision_requests').get()).toMatchObject({ n: 1 });
+  });
+});

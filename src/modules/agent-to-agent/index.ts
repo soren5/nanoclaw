@@ -29,6 +29,7 @@ import { handleFactoryAction } from './factory.js';
 import { handleRepositoryAction } from './repository.js';
 import { handleDispatchChild } from './dispatch.js';
 import { handleProjectAction } from './projects.js';
+import { handleProvisionAction } from './provisioning.js';
 import { unguarded } from '../../guard/index.js';
 import { agentsCreate } from './guard.js';
 import { applyA2aMessageGate } from './message-gate.js';
@@ -85,6 +86,18 @@ registerDeliveryAction(
   handleDispatchChild,
   unguarded('dispatch handler enforces host relation grant'),
 );
+registerDeliveryAction(
+  'provision.request',
+  handleProvisionAction,
+  unguarded('provisioning handler uses authenticated session and owner approval before materialization'),
+);
+for (const action of ['provision.activate', 'provision.dispatch']) {
+  registerDeliveryAction(
+    action,
+    handleProvisionAction,
+    unguarded('provisioning lifecycle handler verifies direct relation and derived capability'),
+  );
+}
 for (const action of [
   'project.create_child',
   'project.dispatch_child',

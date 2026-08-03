@@ -654,7 +654,13 @@ export async function handleFactoryAction(content: Record<string, unknown>, sess
       instructions_revision: row.instruction_revision,
     });
   }
-  if (operation === 'factory.create_local_agent') return createChild(session, content);
+  if (operation === 'factory.create_local_agent')
+    return deny(
+      session,
+      operation,
+      content,
+      'Legacy direct creation is disabled; use factory_request_agent_provision.',
+    );
   if (operation === 'factory.update_instructions') return updateInstructions(session, content);
   if (operation === 'factory.request_capability_change') return requestCapability(session, content);
   if (operation === 'factory.wire_agent_channel') return wireAgentChannel(session, content);

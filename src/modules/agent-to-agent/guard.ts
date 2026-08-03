@@ -2,11 +2,10 @@
  * Agent-to-agent guard adapter — the module's catalog entries, composed at
  * the module edge (imported by ./index.ts).
  *
- * agents.create — the cli_scope branch moved verbatim out of
- * create-agent.ts: `global` scope creates directly (create_agent is the
- * intended primitive for trusted owner agent groups); anything else — the
- * default `group` scope, and unknown/missing config, fail-closed — holds for
- * the requesting group's admin chain.
+ * agents.create is now a retired compatibility action. Generic descendants
+ * are created only through the immutable owner-approved provisioning
+ * contract; no CLI scope, including `global`, can turn a raw container system
+ * message into a new central-DB principal.
  *
  * a2a.send — the decision moved verbatim out of routeAgentMessage, in its
  * original check order: a missing destination row denies; a missing target
@@ -18,7 +17,6 @@
  * row falls through to the structural checks.
  */
 import { getAgentGroup } from '../../db/agent-groups.js';
-import { getContainerConfig } from '../../db/container-configs.js';
 import { ALLOW, DENY, HOLD, defineGuardedAction } from '../../guard/index.js';
 import { hasDestination } from './db/agent-destinations.js';
 import { getMessagePolicy } from './db/agent-message-policies.js';
@@ -29,11 +27,6 @@ import { getMessagePolicy } from './db/agent-message-policies.js';
  * consult site guarantees its catalog entry is registered — without a cycle.
  */
 export const A2A_MESSAGE_GATE_ACTION = 'a2a_message_gate';
-// Owner-authorized bounded factory: Copilot may create only fresh local-model
-// children. It cannot use this exception to alter mounts, credentials,
-// providers, packages, deployment, or any existing agent's permissions.
-const COPILOT_AGENT_FACTORY_GROUP_ID = 'ag-2368054c-2186-47cd-9ebe-4d4868176377';
-
 export const agentsCreate = defineGuardedAction({
   action: 'agents.create',
   grantActionName: 'create_agent',
@@ -52,26 +45,9 @@ export const agentsCreate = defineGuardedAction({
   },
   decide: (input) => {
     if (input.actor.kind !== 'agent') return DENY('create_agent is a container-originated action.');
-    if (
-      input.actor.agentGroupId === COPILOT_AGENT_FACTORY_GROUP_ID &&
-      input.payload.provider === 'openai-compatible' &&
-      typeof input.payload.model === 'string'
-    ) {
-      return ALLOW('owner-authorized Copilot local-agent factory');
-    }
-    if (input.payload.provider === 'openai-compatible') {
-      return HOLD('local-model agent creation requires explicit admin approval');
-    }
-    const cliScope = getContainerConfig(input.actor.agentGroupId)?.cli_scope ?? 'group';
-    if (cliScope === 'global') {
-      // Trusted owner agent group — an approval tap on every sub-agent spawn
-      // would be needless friction.
-      return ALLOW('trusted global-scope agent group');
-    }
-    // The realistic prompt-injection victim (default `group` scope) — and any
-    // unknown config value, fail-closed — requires an admin before any
-    // central-DB write.
-    return HOLD('agent-initiated create_agent requires admin approval');
+    return DENY(
+      'Legacy create_agent is disabled; use factory_request_agent_provision for an owner-approved constrained child.',
+    );
   },
 });
 
