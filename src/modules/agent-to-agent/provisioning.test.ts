@@ -42,6 +42,7 @@ vi.mock('./local-model-health.js', () => ({ probeLocalModel: (...args: unknown[]
 vi.mock('./write-destinations.js', () => ({ writeDestinations: (...args: unknown[]) => writeDestinations(...args) }));
 
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
+import { createMessagingGroup } from '../../db/messaging-groups.js';
 import type { AgentGroup, Session } from '../../types.js';
 import { getLiveRelation } from './relations.js';
 import {
@@ -163,6 +164,82 @@ describe('owner-approved autonomous provisioning', () => {
         .prepare('SELECT state, failure_category FROM agent_provision_requests WHERE request_id=?')
         .get(request.request_id),
     ).toMatchObject({ state: 'failed', failure_category: 'materialization_failed' });
+  });
+
+  it('materializes an owner-approved singleton as its own strict Discord responder', async () => {
+    await requestAgentProvision(
+      {
+        template_id: 'reviewer',
+        display_name: 'Review singleton',
+        requested_actions: ['get-status'],
+        channel_binding: { channel_type: 'discord', platform_id: 'discord:123456:654321', mode: 'singleton' },
+      },
+      session,
+    );
+    const request = getDb().prepare('SELECT * FROM agent_provision_requests').get() as Record<string, string>;
+    await approval()({ session, payload: { request_id: request.request_id }, approval: { approval_id: 'owner' } });
+    const childId = (
+      getDb()
+        .prepare('SELECT provisioned_child_group_id FROM agent_provision_requests WHERE request_id=?')
+        .get(request.request_id) as {
+        provisioned_child_group_id: string;
+      }
+    ).provisioned_child_group_id;
+    expect(
+      getDb().prepare('SELECT COUNT(*) AS n FROM messaging_groups WHERE platform_id=?').get('discord:123456:654321'),
+    ).toMatchObject({ n: 1 });
+    expect(
+      getDb().prepare('SELECT COUNT(*) AS n FROM messaging_group_agents WHERE agent_group_id=?').get(childId),
+    ).toMatchObject({ n: 1 });
+  });
+
+  it('adds a project child as a report-only project member without creating another responder', async () => {
+    createMessagingGroup({
+      id: 'mg-project',
+      channel_type: 'discord',
+      platform_id: 'discord:123456:777777',
+      instance: 'discord',
+      name: 'project',
+      is_group: 1,
+      unknown_sender_policy: 'strict',
+      created_at: new Date().toISOString(),
+    });
+    getDb()
+      .prepare(
+        `INSERT INTO projects (project_id, project_parent_group_id, channel_type, platform_id, messaging_group_id, created_at)
+         VALUES ('project-one', ?, 'discord', 'discord:123456:777777', 'mg-project', ?)`,
+      )
+      .run(ROOT, new Date().toISOString());
+    await requestAgentProvision(
+      {
+        template_id: 'local-test',
+        display_name: 'Project tests',
+        requested_actions: ['get-status'],
+        project_id: 'project-one',
+        channel_binding: { channel_type: 'discord', platform_id: 'discord:123456:777777', mode: 'project-report' },
+      },
+      session,
+    );
+    const request = getDb().prepare('SELECT * FROM agent_provision_requests').get() as Record<string, string>;
+    await approval()({ session, payload: { request_id: request.request_id }, approval: { approval_id: 'owner' } });
+    const childId = (
+      getDb()
+        .prepare('SELECT provisioned_child_group_id FROM agent_provision_requests WHERE request_id=?')
+        .get(request.request_id) as {
+        provisioned_child_group_id: string;
+      }
+    ).provisioned_child_group_id;
+    expect(
+      getDb().prepare('SELECT project_id, agent_group_id FROM project_agents WHERE agent_group_id=?').get(childId),
+    ).toMatchObject({ project_id: 'project-one', agent_group_id: childId });
+    expect(
+      getDb()
+        .prepare("SELECT COUNT(*) AS n FROM agent_destinations WHERE agent_group_id=? AND local_name='project'")
+        .get(childId),
+    ).toMatchObject({ n: 1 });
+    expect(
+      getDb().prepare('SELECT COUNT(*) AS n FROM messaging_group_agents WHERE messaging_group_id=?').get('mg-project'),
+    ).toMatchObject({ n: 0 });
   });
 
   it('denies a provisioned descendant that tries to exceed its frozen template ceiling', async () => {

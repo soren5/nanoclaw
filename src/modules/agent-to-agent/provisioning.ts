@@ -8,6 +8,11 @@ import { wakeContainer } from '../../container-runner.js';
 import { createAgentGroup, getAgentGroup, getAgentGroupByFolder } from '../../db/agent-groups.js';
 import { getContainerConfig, updateContainerConfigScalars } from '../../db/container-configs.js';
 import { getDb, hasTable } from '../../db/connection.js';
+import {
+  createMessagingGroup,
+  createMessagingGroupAgent,
+  getMessagingGroupByPlatform,
+} from '../../db/messaging-groups.js';
 import { findSessionByAgentGroup, getSessionsByAgentGroup } from '../../db/sessions.js';
 import { initGroupFilesystem } from '../../group-init.js';
 import { resolveSession, writeSessionMessage } from '../../session-manager.js';
@@ -23,7 +28,7 @@ import { createDestination, getDestinationByName, normalizeName } from './db/age
 import { createRelation, getLiveRelation } from './relations.js';
 import { writeDestinations } from './write-destinations.js';
 import { probeLocalModel } from './local-model-health.js';
-import type { AgentGroup, Session } from '../../types.js';
+import type { AgentGroup, MessagingGroup, Session } from '../../types.js';
 
 const DISCORD = /^discord:([1-9][0-9]{4,24}):([1-9][0-9]{4,24})$/;
 const ACTIONS = new Set(['activate-child', 'dispatch-child', 'list-agents', 'get-status', 'run-smoke-test']);
@@ -58,6 +63,14 @@ type ProvisionRow = {
   projection_state: 'ready' | 'pending';
   created_at: string;
   resolved_at: string | null;
+};
+type ProjectRow = {
+  project_id: string;
+  project_parent_group_id: string;
+  channel_type: string;
+  platform_id: string;
+  messaging_group_id: string;
+  closed_at: string | null;
 };
 
 const now = () => new Date().toISOString();
@@ -116,6 +129,19 @@ function provisionedContract(agentGroupId: string): ProvisionRow | undefined {
   return getDb()
     .prepare("SELECT * FROM agent_provision_requests WHERE provisioned_child_group_id=? AND state='provisioned'")
     .get(agentGroupId) as ProvisionRow | undefined;
+}
+function liveProject(projectId: string): ProjectRow | undefined {
+  return getDb().prepare('SELECT * FROM projects WHERE project_id=? AND closed_at IS NULL').get(projectId) as
+    | ProjectRow
+    | undefined;
+}
+function parentBelongsToProject(parentId: string, project: ProjectRow): boolean {
+  return (
+    project.project_parent_group_id === parentId ||
+    !!getDb()
+      .prepare('SELECT 1 FROM project_agents WHERE project_id=? AND agent_group_id=? AND removed_at IS NULL')
+      .get(project.project_id, parentId)
+  );
 }
 /** A provisioned parent may only request children within its frozen template ceiling. */
 function parentCanProvision(parentId: string, requestedActions: string[]): boolean {
@@ -207,9 +233,17 @@ function requestPayload(
         !legalModes.includes(channelMode as never)))
   )
     return undefined;
-  if (projectId && !getDb().prepare('SELECT 1 FROM projects WHERE project_id=? AND closed_at IS NULL').get(projectId))
-    return undefined;
+  const project = projectId ? liveProject(projectId) : undefined;
+  if (projectId && (!project || !parentBelongsToProject(session.agent_group_id, project))) return undefined;
   if (projectId && parentRelation?.project_id && parentRelation.project_id !== projectId) return undefined;
+  if (
+    channelMode === 'project-report' || channelMode === 'project-alias'
+      ? !project || channelType !== project.channel_type || platformId !== project.platform_id
+      : channelMode === 'singleton'
+        ? !channelType || !platformId
+        : channelType !== null || platformId !== null || channelMode !== null
+  )
+    return undefined;
   return {
     projectId,
     templateId,
@@ -304,6 +338,18 @@ async function materialize(request: ProvisionRow, session: Session, approvalId: 
     const health = await probeLocalModel(template.allowedModels[0]);
     if (!health.ok) throw new Error(`Local model backend is unhealthy: ${health.category}.`);
   }
+  const project = request.project_id ? liveProject(request.project_id) : undefined;
+  if (request.project_id && (!project || !parentBelongsToProject(parent.id, project)))
+    throw new Error('Project is unavailable or the parent is no longer a project member.');
+  if ((request.channel_mode === 'project-report' || request.channel_mode === 'project-alias') && !project)
+    throw new Error('A live matching project channel is required.');
+  if (
+    request.channel_mode === 'singleton' &&
+    (!request.channel_type ||
+      !request.platform_id ||
+      getMessagingGroupByPlatform(request.channel_type, request.platform_id, request.channel_type))
+  )
+    throw new Error('The requested singleton channel is unavailable or already wired.');
   const folder = parentFolder(request.normalized_name);
   const groupId = `ag-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const createdAt = now();
@@ -314,6 +360,19 @@ async function materialize(request: ProvisionRow, session: Session, approvalId: 
     agent_provider: null,
     created_at: createdAt,
   };
+  const singletonGroup: MessagingGroup | undefined =
+    request.channel_mode === 'singleton' && request.channel_type && request.platform_id
+      ? {
+          id: crypto.randomUUID(),
+          channel_type: request.channel_type,
+          platform_id: request.platform_id,
+          instance: request.channel_type,
+          name: request.display_name,
+          is_group: 1,
+          unknown_sender_policy: 'strict',
+          created_at: createdAt,
+        }
+      : undefined;
   try {
     getDb().transaction(() => {
       createAgentGroup(group);
@@ -333,6 +392,49 @@ async function materialize(request: ProvisionRow, session: Session, approvalId: 
         target_id: groupId,
         created_at: createdAt,
       });
+      if (singletonGroup) {
+        createMessagingGroup(singletonGroup);
+        createMessagingGroupAgent({
+          id: crypto.randomUUID(),
+          messaging_group_id: singletonGroup.id,
+          agent_group_id: groupId,
+          engage_mode: 'mention-sticky',
+          engage_pattern: null,
+          sender_scope: 'known',
+          ignored_message_policy: 'drop',
+          session_mode: 'per-thread',
+          threads: 1,
+          priority: 0,
+          created_at: createdAt,
+        });
+      }
+      if (project) {
+        const reportLocalName = 'project';
+        createDestination({
+          agent_group_id: groupId,
+          local_name: reportLocalName,
+          target_type: 'channel',
+          target_id: project.messaging_group_id,
+          created_at: createdAt,
+        });
+        getDb()
+          .prepare(
+            `INSERT INTO project_agents
+             (project_id, agent_group_id, parent_agent_group_id, role_id, alias, parent_local_name,
+              child_parent_local_name, report_destination_local_name, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'parent', ?, ?)`,
+          )
+          .run(
+            project.project_id,
+            groupId,
+            parent.id,
+            template.id,
+            request.normalized_name,
+            request.normalized_name,
+            reportLocalName,
+            createdAt,
+          );
+      }
       createDestination({
         agent_group_id: groupId,
         local_name: 'parent',
