@@ -1,14 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { approvalHandlers, notifications, requestApproval, initGroupFilesystem, writeDestinations, wakeContainer } =
-  vi.hoisted(() => ({
-    approvalHandlers: new Map<string, (context: Record<string, any>) => Promise<void>>(),
-    notifications: vi.fn(),
-    requestApproval: vi.fn().mockResolvedValue(undefined),
-    initGroupFilesystem: vi.fn(),
-    writeDestinations: vi.fn(),
-    wakeContainer: vi.fn().mockResolvedValue(undefined),
-  }));
+const {
+  approvalHandlers,
+  notifications,
+  requestApproval,
+  initGroupFilesystem,
+  writeDestinations,
+  wakeContainer,
+  probeLocalModel,
+} = vi.hoisted(() => ({
+  approvalHandlers: new Map<string, (context: Record<string, any>) => Promise<void>>(),
+  notifications: vi.fn(),
+  requestApproval: vi.fn().mockResolvedValue(undefined),
+  initGroupFilesystem: vi.fn(),
+  writeDestinations: vi.fn(),
+  wakeContainer: vi.fn().mockResolvedValue(undefined),
+  probeLocalModel: vi.fn().mockResolvedValue({ ok: true }),
+}));
 
 vi.mock('../approvals/index.js', () => ({
   notifyAgent: (...args: unknown[]) => notifications(...args),
@@ -30,7 +38,7 @@ vi.mock('../../db/sessions.js', () => ({
   getSessionsByAgentGroup: () => [],
   findSessionByAgentGroup: (agentGroupId: string) => ({ id: `system-${agentGroupId}`, agent_group_id: agentGroupId }),
 }));
-vi.mock('./local-model-health.js', () => ({ probeLocalModel: vi.fn().mockResolvedValue({ ok: true }) }));
+vi.mock('./local-model-health.js', () => ({ probeLocalModel: (...args: unknown[]) => probeLocalModel(...args) }));
 vi.mock('./write-destinations.js', () => ({ writeDestinations: (...args: unknown[]) => writeDestinations(...args) }));
 
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
@@ -127,6 +135,29 @@ describe('owner-approved autonomous provisioning', () => {
     expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_groups').get()).toMatchObject({ n: 1 });
     expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_relations').get()).toMatchObject({ n: 0 });
     expect(getDb().prepare('SELECT COUNT(*) AS n FROM capability_grants').get()).toMatchObject({ n: 0 });
+    expect(
+      getDb()
+        .prepare('SELECT state, failure_category FROM agent_provision_requests WHERE request_id=?')
+        .get(request.request_id),
+    ).toMatchObject({ state: 'failed', failure_category: 'materialization_failed' });
+  });
+
+  it('fails closed before materializing a local-model child when host health is unavailable', async () => {
+    await requestAgentProvision(
+      { template_id: 'local-test', display_name: 'Unavailable local backend', requested_actions: ['activate-child'] },
+      session,
+    );
+    const request = getDb().prepare('SELECT * FROM agent_provision_requests').get() as Record<string, string>;
+    probeLocalModel.mockResolvedValueOnce({ ok: false, category: 'endpoint' });
+
+    await approval()({
+      session,
+      payload: { request_id: request.request_id },
+      approval: { approval_id: 'owner-approval' },
+    });
+
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_groups').get()).toMatchObject({ n: 1 });
+    expect(initGroupFilesystem).not.toHaveBeenCalled();
     expect(
       getDb()
         .prepare('SELECT state, failure_category FROM agent_provision_requests WHERE request_id=?')
