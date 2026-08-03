@@ -28,6 +28,7 @@ import { createAgent, requestCreateAgentHold, validateCreateAgent } from './crea
 import { handleFactoryAction } from './factory.js';
 import { handleRepositoryAction } from './repository.js';
 import { handleDispatchChild } from './dispatch.js';
+import { handleProjectAction } from './projects.js';
 import { unguarded } from '../../guard/index.js';
 import { agentsCreate } from './guard.js';
 import { applyA2aMessageGate } from './message-gate.js';
@@ -68,6 +69,8 @@ registerDeliveryAction(
   handleFactoryAction,
   unguarded('factory handler authenticates Copilot and authorizes every operation'),
 );
+for (const action of ['factory.wire_agent_channel', 'factory.list_channel_wirings', 'factory.unwire_agent_channel'])
+  registerDeliveryAction(action, handleFactoryAction, unguarded('factory handler enforces host grants'));
 
 registerApprovalHandler(A2A_MESSAGE_GATE_ACTION, applyA2aMessageGate);
 for (const action of [
@@ -82,3 +85,17 @@ registerDeliveryAction(
   handleDispatchChild,
   unguarded('dispatch handler enforces host relation grant'),
 );
+for (const action of [
+  'project.create_child',
+  'project.dispatch_child',
+  'project.wire_descendant',
+  'project.remove_descendant',
+  'project.list_agents',
+  'project.get_status',
+]) {
+  registerDeliveryAction(
+    action,
+    handleProjectAction,
+    unguarded('project handler enforces host capability and project-relation checks'),
+  );
+}
