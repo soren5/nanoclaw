@@ -607,7 +607,7 @@ export async function handleProvisionAction(content: Record<string, unknown>, se
     return answer(session, {
       operation: 'provision.get_status',
       child_agent_group_id: child,
-      ...getProvisionedStatus(session, child),
+      ...(await getProvisionedStatus(session, child)),
     });
   }
   if (content.action === 'provision.wake') {
@@ -697,7 +697,7 @@ function hasChildCapability(parent: Session, childId: string, action: string): b
 }
 
 /** Redacted status is host evidence, never a leak of session/container internals. */
-export function getProvisionedStatus(parent: Session, childId: string): Record<string, unknown> {
+export async function getProvisionedStatus(parent: Session, childId: string): Promise<Record<string, unknown>> {
   if (!hasChildCapability(parent, childId, 'get-status'))
     return { ok: false, error: 'Child status is not authorized.' };
   const contract = provisionedContract(childId);
@@ -711,15 +711,26 @@ export function getProvisionedStatus(parent: Session, childId: string): Record<s
         .get(childId) as Record<string, unknown> | undefined)
     : undefined;
   if (!contract || !config) return { ok: true, status: 'not_provisioned' };
+  const localHealth =
+    config.provider === 'openai-compatible' && config.model
+      ? await probeLocalModel(config.model).catch(() => ({ ok: false as const, category: 'endpoint' as const }))
+      : null;
+  const status =
+    contract.projection_state === 'pending'
+      ? 'projection_pending'
+      : localHealth && !localHealth.ok
+        ? 'backend_unhealthy'
+        : (last?.state ?? 'provisioned');
   return {
     ok: true,
-    status: contract.projection_state === 'pending' ? 'projection_pending' : (last?.state ?? 'provisioned'),
+    status,
     template_id: contract.template_id,
     template_revision: contract.template_revision,
     provider: config.provider,
     model: config.model,
     last_transition: last ? { state: last.state, at: last.created_at } : null,
     projection_state: contract.projection_state,
+    backend_health: localHealth?.ok ? 'healthy' : localHealth ? localHealth.category : null,
     latest_smoke_test: smoke ?? null,
   };
 }

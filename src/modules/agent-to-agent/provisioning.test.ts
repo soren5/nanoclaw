@@ -288,12 +288,20 @@ describe('owner-approved autonomous provisioning', () => {
       )
       .run(childId, new Date().toISOString());
 
-    expect(getProvisionedStatus(session, childId)).toMatchObject({
+    expect(await getProvisionedStatus(session, childId)).toMatchObject({
       ok: true,
       template_id: 'local-test',
       provider: 'openai-compatible',
     });
-    expect(getProvisionedStatus({ ...session, agent_group_id: 'ag-outsider' }, childId)).toMatchObject({ ok: false });
+    expect(await getProvisionedStatus({ ...session, agent_group_id: 'ag-outsider' }, childId)).toMatchObject({
+      ok: false,
+    });
+    probeLocalModel.mockResolvedValueOnce({ ok: false, category: 'completion' });
+    expect(await getProvisionedStatus(session, childId)).toMatchObject({
+      ok: true,
+      status: 'backend_unhealthy',
+      backend_health: 'completion',
+    });
     expect(await wakeProvisionedChild(session, childId)).toMatchObject({ ok: true });
     expect(wakeContainer).toHaveBeenCalled();
     expect(await runProvisionedSmokeTest(session, childId)).toMatchObject({ ok: true, state: 'running' });
