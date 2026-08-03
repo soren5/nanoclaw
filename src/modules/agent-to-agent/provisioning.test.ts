@@ -35,6 +35,9 @@ vi.mock('../../session-manager.js', () => ({
   writeSessionMessage: vi.fn(),
 }));
 vi.mock('../../db/sessions.js', () => ({
+  deletePendingApproval: vi.fn(),
+  getPendingApprovalsByAction: () => [],
+  getSession: () => undefined,
   getSessionsByAgentGroup: () => [],
   findSessionByAgentGroup: (agentGroupId: string) => ({ id: `system-${agentGroupId}`, agent_group_id: agentGroupId }),
 }));

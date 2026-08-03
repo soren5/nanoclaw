@@ -13,7 +13,13 @@ import {
   createMessagingGroupAgent,
   getMessagingGroupByPlatform,
 } from '../../db/messaging-groups.js';
-import { findSessionByAgentGroup, getSessionsByAgentGroup } from '../../db/sessions.js';
+import {
+  deletePendingApproval,
+  findSessionByAgentGroup,
+  getPendingApprovalsByAction,
+  getSession,
+  getSessionsByAgentGroup,
+} from '../../db/sessions.js';
 import { initGroupFilesystem } from '../../group-init.js';
 import { resolveSession, writeSessionMessage } from '../../session-manager.js';
 import {
@@ -41,6 +47,7 @@ const ACTIONS = new Set([
 ]);
 const MAX_OVERLAY = 8_000;
 const MAX_NAME = 64;
+const APPROVAL_TTL_MS = 24 * 60 * 60 * 1_000;
 const REPOSITORY_ID = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SMOKE_FIXTURES: Record<string, { prompt: string; maxOutputChars: number }> = {
   'basic-agent-message': {
@@ -310,6 +317,7 @@ export async function requestAgentProvision(content: Record<string, unknown>, se
       payload: { request_id: requestId },
       title: `Provision agent: ${parsed.displayName}`,
       question: `Approve constrained ${parsed.templateId} child "${parsed.displayName}" for ${getAgentGroup(session.agent_group_id)!.name}?${parsed.platformId ? ` Bind ${parsed.channelMode} to ${parsed.platformId}.` : ''}`,
+      expiresAt: new Date(Date.now() + APPROVAL_TTL_MS).toISOString(),
     });
   } catch (err) {
     getDb()
@@ -595,6 +603,51 @@ registerApprovalResolvedHandler(({ approval, session, outcome }) => {
     .run(now(), payload.request_id);
   audit(payload.request_id, session.agent_group_id, 'provision.request', 'rejected', payload);
 });
+
+/** Host-sweep expiry for immutable pending provisioning contracts. */
+export async function sweepExpiredProvisionApprovals(nowIso = now()): Promise<number> {
+  const expired = getPendingApprovalsByAction('agent_provision').filter(
+    (approval) => approval.status === 'pending' && !!approval.expires_at && approval.expires_at <= nowIso,
+  );
+  for (const approval of expired) {
+    let payload: { request_id?: string } = {};
+    try {
+      payload = JSON.parse(approval.payload) as { request_id?: string };
+    } catch {
+      // A malformed opaque payload cannot authorize anything; remove only its pending card.
+    }
+    if (payload.request_id) {
+      const request = row(payload.request_id);
+      if (request?.state === 'pending') {
+        getDb()
+          .prepare(
+            "UPDATE agent_provision_requests SET state='failed', failure_category='approval_expired', resolved_at=? WHERE request_id=?",
+          )
+          .run(nowIso, request.request_id);
+        audit(request.request_id, request.parent_agent_group_id, 'provision.request', 'expired', {
+          approval_id: approval.approval_id,
+        });
+      }
+    }
+    deletePendingApproval(approval.approval_id);
+    const session = approval.session_id ? getSession(approval.session_id) : undefined;
+    if (session)
+      writeSessionMessage(session.agent_group_id, session.id, {
+        id: `provision-expired-${crypto.randomUUID()}`,
+        kind: 'chat',
+        timestamp: nowIso,
+        platformId: session.agent_group_id,
+        channelType: 'agent',
+        threadId: null,
+        content: JSON.stringify({
+          text: 'Your agent provisioning request expired before owner approval.',
+          sender: 'system',
+          senderId: 'system',
+        }),
+      });
+  }
+  return expired.length;
+}
 
 export async function handleProvisionAction(content: Record<string, unknown>, session: Session): Promise<void> {
   if (content.action === 'provision.request') return requestAgentProvision(content, session);
