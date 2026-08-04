@@ -124,6 +124,50 @@ describe('owner-approved autonomous provisioning', () => {
     expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_groups').get()).toMatchObject({ n: 2 });
   });
 
+  it('bootstraps a requirements project and its sole ordinary channel responder in one approved transaction', async () => {
+    await requestAgentProvision(
+      {
+        template_id: 'requirements-parent',
+        display_name: 'Requirements',
+        repository_id: 'soren5/agent-monitoring-ui',
+        project_bootstrap: { project_id: 'agent-monitoring-ui', platform_id: 'discord:123456:888888' },
+      },
+      session,
+    );
+    const request = getDb().prepare('SELECT * FROM agent_provision_requests').get() as Record<string, string>;
+    expect(request).toMatchObject({
+      state: 'pending',
+      project_bootstrap_id: 'agent-monitoring-ui',
+      channel_mode: 'project-parent',
+    });
+
+    await approval()({
+      session,
+      payload: { request_id: request.request_id },
+      approval: { approval_id: 'owner-approval' },
+    });
+    const childId = (
+      getDb().prepare('SELECT * FROM agent_provision_requests WHERE request_id=?').get(request.request_id) as Record<
+        string,
+        string
+      >
+    ).provisioned_child_group_id;
+    expect(getDb().prepare('SELECT * FROM projects WHERE project_id=?').get('agent-monitoring-ui')).toMatchObject({
+      project_parent_group_id: childId,
+      platform_id: 'discord:123456:888888',
+    });
+    expect(getLiveRelation(childId)).toMatchObject({ project_id: 'agent-monitoring-ui' });
+    expect(
+      getDb().prepare('SELECT COUNT(*) AS n FROM messaging_group_agents WHERE agent_group_id=?').get(childId),
+    ).toMatchObject({ n: 1 });
+  });
+
+  it('rejects a requirements parent unless it atomically bootstraps a project channel', async () => {
+    await requestAgentProvision({ template_id: 'requirements-parent', display_name: 'Requirements' }, session);
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_provision_requests').get()).toMatchObject({ n: 0 });
+    expect(requestApproval).not.toHaveBeenCalled();
+  });
+
   it('does not create a usable child when materialization fails', async () => {
     await requestAgentProvision(
       { template_id: 'local-test', display_name: 'Broken', requested_actions: ['activate-child'] },

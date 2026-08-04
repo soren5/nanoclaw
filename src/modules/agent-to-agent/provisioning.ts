@@ -34,6 +34,7 @@ import { createDestination, getDestinationByName, normalizeName } from './db/age
 import { createRelation, getLiveRelation, removeRelationSubtree } from './relations.js';
 import { writeDestinations } from './write-destinations.js';
 import { probeLocalModel } from './local-model-health.js';
+import { createProjectInTransaction } from './projects.js';
 import type { AgentGroup, MessagingGroup, Session } from '../../types.js';
 
 const DISCORD = /^discord:([1-9][0-9]{4,24}):([1-9][0-9]{4,24})$/;
@@ -60,6 +61,7 @@ type ProvisionRow = {
   request_id: string;
   parent_agent_group_id: string;
   project_id: string | null;
+  project_bootstrap_id: string | null;
   template_id: string;
   template_revision: string;
   display_name: string;
@@ -178,6 +180,8 @@ function requestPayload(
 ):
   | {
       projectId: string | null;
+      projectBootstrapId: string | null;
+      projectBootstrapPlatformId: string | null;
       templateId: string;
       displayName: string;
       normalizedName: string;
@@ -199,6 +203,7 @@ function requestPayload(
         'requested_actions',
         'instruction_overlay',
         'project_id',
+        'project_bootstrap',
         'repository_id',
         'channel_binding',
       ].includes(key),
@@ -214,6 +219,13 @@ function requestPayload(
       : [];
   const overlay = content.instruction_overlay === undefined ? '' : content.instruction_overlay;
   const projectId = typeof content.project_id === 'string' ? content.project_id : null;
+  const bootstrap = content.project_bootstrap;
+  const bootstrapObject =
+    bootstrap && typeof bootstrap === 'object' && !Array.isArray(bootstrap)
+      ? (bootstrap as Record<string, unknown>)
+      : undefined;
+  const projectBootstrapId = typeof bootstrapObject?.project_id === 'string' ? bootstrapObject.project_id : null;
+  const bootstrapPlatformId = typeof bootstrapObject?.platform_id === 'string' ? bootstrapObject.platform_id : null;
   const repositoryId = typeof content.repository_id === 'string' ? content.repository_id : null;
   const channel = content.channel_binding;
   const channelObject =
@@ -236,6 +248,18 @@ function requestPayload(
     !actions.every((action) => ACTIONS.has(action)) ||
     !parentCanProvision(session.agent_group_id, actions) ||
     (repositoryId !== null && !REPOSITORY_ID.test(repositoryId)) ||
+    (bootstrap !== undefined &&
+      (!bootstrapObject ||
+        !Object.keys(bootstrapObject).every((key) => ['project_id', 'platform_id'].includes(key)) ||
+        !projectBootstrapId ||
+        !/^[a-z0-9][a-z0-9-]{1,62}$/.test(projectBootstrapId) ||
+        !bootstrapPlatformId ||
+        !DISCORD.test(bootstrapPlatformId) ||
+        templateId !== 'requirements-parent' ||
+        !!parentRelation ||
+        !!projectId ||
+        channel !== undefined)) ||
+    (templateId === 'requirements-parent' && !projectBootstrapId) ||
     (content.requested_actions !== undefined && !Array.isArray(content.requested_actions)) ||
     (channelObject &&
       !Object.keys(channelObject).every((key) => ['channel_type', 'platform_id', 'mode'].includes(key))) ||
@@ -249,6 +273,7 @@ function requestPayload(
     return undefined;
   const project = projectId ? liveProject(projectId) : undefined;
   if (projectId && (!project || !parentBelongsToProject(session.agent_group_id, project))) return undefined;
+  if (projectBootstrapId && liveProject(projectBootstrapId)) return undefined;
   if (projectId && parentRelation?.project_id && parentRelation.project_id !== projectId) return undefined;
   if (
     channelMode === 'project-report' || channelMode === 'project-alias'
@@ -260,6 +285,8 @@ function requestPayload(
     return undefined;
   return {
     projectId,
+    projectBootstrapId,
+    projectBootstrapPlatformId: bootstrapPlatformId,
     templateId,
     displayName,
     normalizedName,
@@ -289,13 +316,14 @@ export async function requestAgentProvision(content: Record<string, unknown>, se
   getDb()
     .prepare(
       `INSERT INTO agent_provision_requests
-     (request_id, parent_agent_group_id, project_id, template_id, template_revision, display_name, normalized_name, requested_actions_json, instruction_overlay, repository_id, channel_type, platform_id, channel_mode, state, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+     (request_id, parent_agent_group_id, project_id, project_bootstrap_id, template_id, template_revision, display_name, normalized_name, requested_actions_json, instruction_overlay, repository_id, channel_type, platform_id, channel_mode, state, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
     )
     .run(
       requestId,
       session.agent_group_id,
       parsed.projectId,
+      parsed.projectBootstrapId,
       parsed.templateId,
       templateRevision(template),
       parsed.displayName,
@@ -303,9 +331,9 @@ export async function requestAgentProvision(content: Record<string, unknown>, se
       JSON.stringify(parsed.actions),
       parsed.overlay,
       parsed.repositoryId,
-      parsed.channelType,
-      parsed.platformId,
-      parsed.channelMode,
+      parsed.projectBootstrapId ? 'discord' : parsed.channelType,
+      parsed.projectBootstrapId ? parsed.projectBootstrapPlatformId : parsed.platformId,
+      parsed.projectBootstrapId ? 'project-parent' : parsed.channelMode,
       createdAt,
     );
   audit(requestId, session.agent_group_id, 'provision.request', 'held', content);
@@ -316,7 +344,7 @@ export async function requestAgentProvision(content: Record<string, unknown>, se
       action: 'agent_provision',
       payload: { request_id: requestId },
       title: `Provision agent: ${parsed.displayName}`,
-      question: `Approve constrained ${parsed.templateId} child "${parsed.displayName}" for ${getAgentGroup(session.agent_group_id)!.name}?${parsed.platformId ? ` Bind ${parsed.channelMode} to ${parsed.platformId}.` : ''}`,
+      question: `Approve constrained ${parsed.templateId} child "${parsed.displayName}" for ${getAgentGroup(session.agent_group_id)!.name}?${parsed.projectBootstrapId ? ` Create project ${parsed.projectBootstrapId} and bind its shared channel to ${parsed.projectBootstrapPlatformId}.` : parsed.platformId ? ` Bind ${parsed.channelMode} to ${parsed.platformId}.` : ''}`,
       expiresAt: new Date(Date.now() + APPROVAL_TTL_MS).toISOString(),
     });
   } catch (err) {
@@ -359,6 +387,16 @@ async function materialize(request: ProvisionRow, session: Session, approvalId: 
   if ((request.channel_mode === 'project-report' || request.channel_mode === 'project-alias') && !project)
     throw new Error('A live matching project channel is required.');
   if (
+    request.project_bootstrap_id &&
+    (request.template_id !== 'requirements-parent' ||
+      getLiveRelation(parent.id) ||
+      !request.channel_type ||
+      !request.platform_id ||
+      !DISCORD.test(request.platform_id) ||
+      liveProject(request.project_bootstrap_id))
+  )
+    throw new Error('The requested requirements project bootstrap is no longer valid.');
+  if (
     request.channel_mode === 'singleton' &&
     (!request.channel_type ||
       !request.platform_id ||
@@ -399,7 +437,13 @@ async function materialize(request: ProvisionRow, session: Session, approvalId: 
         provider: template.provider,
       });
       updateContainerConfigScalars(groupId, { model: template.allowedModels[0], cli_scope: 'disabled' });
-      createRelation(parent.id, groupId, { projectId: request.project_id, provisionRequestId: request.request_id });
+      const bootstrapProject = request.project_bootstrap_id
+        ? createProjectInTransaction(request.project_bootstrap_id, groupId, request.platform_id!)
+        : undefined;
+      createRelation(parent.id, groupId, {
+        projectId: bootstrapProject?.project_id ?? request.project_id,
+        provisionRequestId: request.request_id,
+      });
       createDestination({
         agent_group_id: parent.id,
         local_name: request.normalized_name,

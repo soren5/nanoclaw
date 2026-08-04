@@ -12,12 +12,13 @@ An authenticated parent submits `factory_request_agent_provision`:
 
 ```json
 {
-  "project_id": "optional host-owned project",
-  "template_id": "local-test",
-  "display_name": "api-tests",
-  "requested_capability_profile": "project-test-child",
+  "template_id": "requirements-parent",
+  "display_name": "Requirements",
   "repository_id": "optional approved repository",
-  "channel_binding": { "channel_type": "discord", "platform_id": "canonical optional ID" }
+  "project_bootstrap": {
+    "project_id": "agent-monitoring-ui",
+    "platform_id": "discord:<guild-id>:<channel-id>"
+  }
 }
 ```
 
@@ -28,11 +29,18 @@ creating a pending row. The approval card shows the exact derived child profile.
 Approval atomically creates the child and all contract records. Rejection or
 expiry creates nothing. The contract is immutable; a change is a new request.
 
+`project_bootstrap` is restricted to the `requirements-parent` template and a
+root parent. It is mandatory for that template. One approval creates the
+Requirements agent, its project record, the parent-first shared Discord
+messaging group, repository profile (when requested), and its private session.
+No subsequent `project create` or root-capability command is needed. Other
+templates use `project_id` only to join an already-live project.
+
 ## Persistence
 
 ```text
 agent_provision_requests(
-  request_id PRIMARY KEY, parent_agent_group_id, project_id, template_id,
+  request_id PRIMARY KEY, parent_agent_group_id, project_id, project_bootstrap_id, template_id,
   display_name, capability_profile_id, repository_id, channel_type, platform_id,
   state[pending|approved|rejected|provisioned|failed], owner_approval_id,
   created_at, resolved_at, provisioned_child_group_id

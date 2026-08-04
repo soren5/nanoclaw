@@ -26,6 +26,12 @@ The provisioning contract and materializer are deliberately one delivery unit:
 approval cannot be considered complete if it leaves a child pending manual
 enrollment, grant, channel wiring, or session setup.
 
+Every project begins through an approved `requirements-parent` request with a
+canonical Discord `project_bootstrap`. The host creates the shared project
+channel and makes that Requirements agent its sole ordinary-message responder
+in the same transaction. This is deliberately unavailable for any other
+template or a nested parent.
+
 ## Shared invariants
 
 - The host derives caller identity from the authenticated session.

@@ -138,8 +138,11 @@ function projectChildInstructions(role: string): string {
   return `# Project ${role} agent\n\nYou are a constrained child in one host-managed project. You may only perform work dispatched by your project parent, report through the project destination, and use capabilities the host has explicitly granted. You cannot change routing, credentials, mounts, packages, provider, permissions, or project membership.\n`;
 }
 
-/** Owner-only setup primitive. It does not issue project capabilities. */
-export function createProject(projectId: string, parentId: string, platformId: string): Project {
+/**
+ * Create a project inside an existing host transaction. This has no
+ * authorization surface: callers must already have performed owner approval.
+ */
+export function createProjectInTransaction(projectId: string, parentId: string, platformId: string): Project {
   if (!/^[a-z0-9][a-z0-9-]{1,62}$/.test(projectId) || !validDiscord(platformId))
     throw new Error('Invalid project ID or Discord server channel ID.');
   if (!getAgentGroup(parentId)) throw new Error('Project parent not found.');
@@ -173,28 +176,32 @@ export function createProject(projectId: string, parentId: string, platformId: s
     created_at: mg.created_at,
     closed_at: null,
   };
-  getDb().transaction(() => {
-    createMessagingGroup(mg);
-    getDb()
-      .prepare(
-        'INSERT INTO projects (project_id, project_parent_group_id, channel_type, platform_id, messaging_group_id, created_at) VALUES (@project_id, @project_parent_group_id, @channel_type, @platform_id, @messaging_group_id, @created_at)',
-      )
-      .run(p);
-    // Parent is the sole ordinary inbound responder. Children are report-only.
-    createMessagingGroupAgent({
-      id: crypto.randomUUID(),
-      messaging_group_id: mg.id,
-      agent_group_id: parentId,
-      engage_mode: 'pattern',
-      engage_pattern: '.',
-      sender_scope: 'known',
-      ignored_message_policy: 'drop',
-      session_mode: 'per-thread',
-      threads: 1,
-      priority: 0,
-      created_at: mg.created_at,
-    });
-  })();
+  createMessagingGroup(mg);
+  getDb()
+    .prepare(
+      'INSERT INTO projects (project_id, project_parent_group_id, channel_type, platform_id, messaging_group_id, created_at) VALUES (@project_id, @project_parent_group_id, @channel_type, @platform_id, @messaging_group_id, @created_at)',
+    )
+    .run(p);
+  // Parent is the sole ordinary inbound responder. Children are report-only.
+  createMessagingGroupAgent({
+    id: crypto.randomUUID(),
+    messaging_group_id: mg.id,
+    agent_group_id: parentId,
+    engage_mode: 'pattern',
+    engage_pattern: '.',
+    sender_scope: 'known',
+    ignored_message_policy: 'drop',
+    session_mode: 'per-thread',
+    threads: 1,
+    priority: 0,
+    created_at: mg.created_at,
+  });
+  return p;
+}
+
+/** Owner-only compatibility primitive. New projects use approved provisioning. */
+export function createProject(projectId: string, parentId: string, platformId: string): Project {
+  const p = getDb().transaction(() => createProjectInTransaction(projectId, parentId, platformId))();
   for (const s of getDb().prepare('SELECT id FROM sessions WHERE agent_group_id=?').all(parentId) as Array<{
     id: string;
   }>) {
