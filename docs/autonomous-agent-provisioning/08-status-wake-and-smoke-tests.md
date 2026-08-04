@@ -40,7 +40,15 @@ and `backend_unhealthy` from ordinary stopped/running states.
 - Wake of a stopped valid child is idempotent and produces no outbound chat.
 - Status cannot disclose a sibling or unrelated child.
 - Smoke test returns bounded/redacted output for pass, timeout, and backend
-  failure.
+failure.
+
+Each run receives a fresh opaque challenge. The fixture instructs the child to
+send the exact response to its already-host-created `parent` destination. The
+host stores only a hash, intercepts that one direct child-to-parent response
+before ordinary agent routing, and marks it passed only on an exact match. A
+different response is failed; no response within two minutes is timed out by
+the host sweep. Neither a Discord message nor a model assertion can complete a
+smoke test.
 
 ## Acceptance criteria
 

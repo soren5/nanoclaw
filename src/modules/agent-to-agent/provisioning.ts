@@ -49,10 +49,11 @@ const ACTIONS = new Set([
 const MAX_OVERLAY = 8_000;
 const MAX_NAME = 64;
 const APPROVAL_TTL_MS = 24 * 60 * 60 * 1_000;
+const SMOKE_TIMEOUT_MS = 2 * 60 * 1_000;
 const REPOSITORY_ID = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SMOKE_FIXTURES: Record<string, { prompt: string; maxOutputChars: number }> = {
   'basic-agent-message': {
-    prompt: 'Host smoke test: reply with exactly `SMOKE_OK` and no other text.',
+    prompt: 'Host smoke test.',
     maxOutputChars: 128,
   },
 };
@@ -979,17 +980,19 @@ export async function runProvisionedSmokeTest(parent: Session, childId: string):
   const childSession = findSessionByAgentGroup(childId);
   if (!childSession) return { ok: false, error: 'Child has no provisioned private session.' };
   const smokeTestId = `smoke-${crypto.randomUUID()}`;
+  const challenge = crypto.randomBytes(18).toString('base64url');
+  const expectedResponse = `SMOKE_OK ${challenge}`;
   getDb()
     .prepare(
-      "INSERT INTO agent_smoke_test_results (smoke_test_id, agent_group_id, fixture_id, state, started_at) VALUES (?, ?, ?, 'running', ?)",
+      "INSERT INTO agent_smoke_test_results (smoke_test_id, agent_group_id, fixture_id, state, expected_response_hash, started_at) VALUES (?, ?, ?, 'running', ?, ?)",
     )
-    .run(smokeTestId, childId, template.smokeTestId, now());
+    .run(smokeTestId, childId, template.smokeTestId, hash(expectedResponse), now());
   audit(contract.request_id, parent.agent_group_id, 'provision.smoke', 'started', { fixture_id: template.smokeTestId });
   writeSessionMessage(childId, childSession.id, {
     id: `smoke-dispatch-${crypto.randomUUID()}`,
     kind: 'agent',
     timestamp: now(),
-    content: fixture.prompt,
+    content: `${fixture.prompt}\n\nUse your existing \`parent\` agent destination to send exactly this text and nothing else: ${expectedResponse}`,
     trigger: 1,
     sourceSessionId: parent.id,
   });
@@ -1000,6 +1003,75 @@ export async function runProvisionedSmokeTest(parent: Session, childId: string):
   });
   await wakeContainer(childSession);
   return { ok: true, smoke_test_id: smokeTestId, state: 'running' };
+}
+
+/**
+ * Host-only smoke completion. The delivery bridge invokes this before normal
+ * a2a routing, so a successful challenge is never a model-asserted state nor
+ * an unsolicited parent message. Only the current opaque challenge can pass.
+ */
+export function observeProvisionedSmokeResponse(
+  sourceAgentGroupId: string,
+  targetAgentGroupId: string | null,
+  content: string,
+): boolean {
+  if (!targetAgentGroupId) return false;
+  const relation = getLiveRelation(sourceAgentGroupId);
+  if (!relation || relation.parent_agent_group_id !== targetAgentGroupId) return false;
+  let text = '';
+  try {
+    const parsed = JSON.parse(content) as { text?: unknown };
+    text = typeof parsed.text === 'string' ? parsed.text.trim() : '';
+  } catch {
+    text = content.trim();
+  }
+  const smoke = getDb()
+    .prepare(
+      "SELECT smoke_test_id, fixture_id, expected_response_hash FROM agent_smoke_test_results WHERE agent_group_id=? AND state='running' ORDER BY started_at DESC LIMIT 1",
+    )
+    .get(sourceAgentGroupId) as
+    | { smoke_test_id: string; fixture_id: string; expected_response_hash: string | null }
+    | undefined;
+  if (!smoke) return false;
+  const passed = !!smoke.expected_response_hash && hash(text) === smoke.expected_response_hash;
+  getDb()
+    .prepare(
+      "UPDATE agent_smoke_test_results SET state=?, output_redacted=?, finished_at=? WHERE smoke_test_id=? AND state='running'",
+    )
+    .run(passed ? 'passed' : 'failed', passed ? 'SMOKE_OK' : 'invalid_response', now(), smoke.smoke_test_id);
+  lifecycle(sourceAgentGroupId, passed ? 'smoke_passed' : 'smoke_failed', { smoke_test_id: smoke.smoke_test_id });
+  const contract = provisionedContract(sourceAgentGroupId);
+  audit(contract?.request_id ?? null, sourceAgentGroupId, 'provision.smoke', passed ? 'passed' : 'failed', {
+    fixture_id: smoke.fixture_id,
+  });
+  return true;
+}
+
+/** Host sweep finalizes tests that never return a valid response. */
+export function sweepProvisionedSmokeTests(nowIso = now()): number {
+  if (!hasTable(getDb(), 'agent_smoke_test_results')) return 0;
+  const cutoff = new Date(Date.parse(nowIso) - SMOKE_TIMEOUT_MS).toISOString();
+  const expired = getDb()
+    .prepare(
+      "SELECT smoke_test_id, agent_group_id FROM agent_smoke_test_results WHERE state='running' AND started_at<=?",
+    )
+    .all(cutoff) as Array<{ smoke_test_id: string; agent_group_id: string }>;
+  for (const smoke of expired) {
+    getDb()
+      .prepare(
+        "UPDATE agent_smoke_test_results SET state='timeout', output_redacted='timeout', finished_at=? WHERE smoke_test_id=? AND state='running'",
+      )
+      .run(nowIso, smoke.smoke_test_id);
+    lifecycle(smoke.agent_group_id, 'smoke_timeout', { smoke_test_id: smoke.smoke_test_id });
+    audit(
+      provisionedContract(smoke.agent_group_id)?.request_id ?? null,
+      smoke.agent_group_id,
+      'provision.smoke',
+      'timeout',
+      {},
+    );
+  }
+  return expired.length;
 }
 
 export function getProvisionedSmokeTest(parent: Session, childId: string): Record<string, unknown> {

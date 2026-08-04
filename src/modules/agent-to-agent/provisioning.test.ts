@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
@@ -8,6 +9,7 @@ const {
   writeDestinations,
   wakeContainer,
   probeLocalModel,
+  writeSessionMessage,
 } = vi.hoisted(() => ({
   approvalHandlers: new Map<string, (context: Record<string, any>) => Promise<void>>(),
   notifications: vi.fn(),
@@ -16,6 +18,7 @@ const {
   writeDestinations: vi.fn(),
   wakeContainer: vi.fn().mockResolvedValue(undefined),
   probeLocalModel: vi.fn().mockResolvedValue({ ok: true }),
+  writeSessionMessage: vi.fn(),
 }));
 
 vi.mock('../approvals/index.js', () => ({
@@ -32,7 +35,7 @@ vi.mock('../../session-manager.js', () => ({
     session: { id: `system-${agentGroupId}`, agent_group_id: agentGroupId },
     created: true,
   }),
-  writeSessionMessage: vi.fn(),
+  writeSessionMessage: (...args: unknown[]) => writeSessionMessage(...args),
 }));
 vi.mock('../../db/sessions.js', () => ({
   deletePendingApproval: vi.fn(),
@@ -55,6 +58,8 @@ import {
   removeProvisionedChild,
   requestAgentProvision,
   runProvisionedSmokeTest,
+  observeProvisionedSmokeResponse,
+  sweepProvisionedSmokeTests,
   wakeProvisionedChild,
 } from './provisioning.js';
 
@@ -392,6 +397,50 @@ describe('owner-approved autonomous provisioning', () => {
     expect(
       getDb().prepare('SELECT fixture_id, state FROM agent_smoke_test_results WHERE agent_group_id=?').get(childId),
     ).toMatchObject({ fixture_id: 'basic-agent-message', state: 'running' });
+
+    const dispatched = writeSessionMessage.mock.calls.find(([id]) => id === childId)?.[2] as { content: string };
+    const expected = /SMOKE_OK [A-Za-z0-9_-]+/.exec(dispatched.content)?.[0];
+    expect(expected).toBeTruthy();
+    expect(observeProvisionedSmokeResponse(childId, ROOT, JSON.stringify({ text: expected }))).toBe(true);
+    expect(
+      getDb()
+        .prepare('SELECT state, output_redacted FROM agent_smoke_test_results WHERE agent_group_id=?')
+        .get(childId),
+    ).toMatchObject({
+      state: 'passed',
+      output_redacted: 'SMOKE_OK',
+    });
+  });
+
+  it('fails invalid smoke output and expires a non-responsive run without trusting either response', async () => {
+    await requestAgentProvision(
+      { template_id: 'local-test', display_name: 'Smoke Timeout', requested_actions: ['run-smoke-test'] },
+      session,
+    );
+    const request = getDb().prepare('SELECT * FROM agent_provision_requests').get() as Record<string, string>;
+    await approval()({ session, payload: { request_id: request.request_id }, approval: { approval_id: 'owner' } });
+    const childId = (
+      getDb().prepare('SELECT provisioned_child_group_id FROM agent_provision_requests').get() as Record<string, string>
+    ).provisioned_child_group_id;
+    await runProvisionedSmokeTest(session, childId);
+    expect(observeProvisionedSmokeResponse(childId, ROOT, JSON.stringify({ text: 'SMOKE_OK forged' }))).toBe(true);
+    expect(
+      getDb().prepare('SELECT state FROM agent_smoke_test_results WHERE agent_group_id=?').get(childId),
+    ).toMatchObject({ state: 'failed' });
+
+    const stale = 'smoke-stale';
+    getDb()
+      .prepare(
+        "INSERT INTO agent_smoke_test_results (smoke_test_id, agent_group_id, fixture_id, state, expected_response_hash, started_at) VALUES (?, ?, 'basic-agent-message', 'running', ?, ?)",
+      )
+      .run(stale, childId, crypto.createHash('sha256').update('unused').digest('hex'), '2026-01-01T00:00:00.000Z');
+    expect(sweepProvisionedSmokeTests('2026-01-01T00:03:00.000Z')).toBe(1);
+    expect(
+      getDb().prepare('SELECT state, output_redacted FROM agent_smoke_test_results WHERE smoke_test_id=?').get(stale),
+    ).toMatchObject({
+      state: 'timeout',
+      output_redacted: 'timeout',
+    });
   });
 
   it('materializes a template-bounded, credential-free repository broker profile', async () => {
