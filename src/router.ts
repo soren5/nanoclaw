@@ -33,7 +33,6 @@ import { log } from './log.js';
 import { resolveSession, writeSessionMessage, writeOutboundDirect } from './session-manager.js';
 import { wakeContainer } from './container-runner.js';
 import { getSession } from './db/sessions.js';
-import { resolveProjectRecipient } from './modules/agent-to-agent/projects.js';
 import type { AgentGroup, MessagingGroup, MessagingGroupAgent } from './types.js';
 import type { InboundEvent } from './channels/adapter.js';
 
@@ -305,6 +304,11 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
   // parent wiring's sender and thread policies, but substitute only the
   // delivery principal.  Thus an unaddressed message still reaches one parent
   // exactly once, while a child can never receive ambient channel traffic.
+  // Keep this dynamic: the project module depends on approval delivery,
+  // which registers router interceptors during module initialization. A
+  // static router → project → approvals → router import would enter the
+  // router module before its interceptor registry exists.
+  const { resolveProjectRecipient } = await import('./modules/agent-to-agent/projects.js');
   const projectRecipient = resolveProjectRecipient(mg.id, messageText, event.threadId ?? null);
   const deliveryAgents: MessagingGroupAgent[] = projectRecipient
     ? agents.slice(0, 1).map((agent) => ({ ...agent, agent_group_id: projectRecipient }))

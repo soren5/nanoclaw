@@ -164,6 +164,20 @@ async function sweep(): Promise<void> {
   }
   // MODULE-HOOK:approvals-reason-sweep:end
 
+  try {
+    const { sweepExpiredProvisionApprovals } = await import('./modules/agent-to-agent/provisioning.js');
+    await sweepExpiredProvisionApprovals();
+  } catch (err) {
+    log.error('Provisioning approval expiry sweep failed', { err });
+  }
+
+  try {
+    const { sweepProvisionedSmokeTests } = await import('./modules/agent-to-agent/provisioning.js');
+    sweepProvisionedSmokeTests();
+  } catch (err) {
+    log.error('Provisioned smoke-test sweep failed', { err });
+  }
+
   setTimeout(sweep, SWEEP_INTERVAL_MS);
 }
 

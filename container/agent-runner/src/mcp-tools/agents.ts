@@ -1,15 +1,14 @@
 /**
- * Agent management MCP tools: create_agent.
+ * Legacy agent-management surface.
  *
  * send_to_agent was removed — sending to another agent is now just
  * send_message(to="agent-name") since agents and channels share the
  * unified destinations namespace.
  *
- * create_agent writes central-DB state. The host authorizes it by CLI scope:
- * trusted owner agent groups (scope 'global') create directly; confined groups
- * require admin approval (see src/modules/agent-to-agent/create-agent.ts). This
- * tool just writes the outbound request; authorization is enforced host-side,
- * not here — the container is untrusted and cannot be relied on to gate itself.
+ * `create_agent` is intentionally no longer registered. All descendants use
+ * the Factory provisioning contract, which freezes a host-derived template
+ * and requires owner approval before a group exists. The host also rejects a
+ * forged legacy system action.
  */
 import { writeMessageOut } from '../db/messages-out.js';
 import { registerTools } from './server.js';
@@ -74,4 +73,4 @@ export const createAgent: McpToolDefinition = {
   },
 };
 
-registerTools([createAgent]);
+registerTools([]);

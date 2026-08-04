@@ -178,36 +178,25 @@ wiring.
 
 ## Owner activation
 
-The host creates the channel record; an agent cannot claim an existing Discord
-channel. With a canonical Discord address and the Requirements group ID, the
-owner runs:
+Project creation is part of an approved `requirements-parent` provisioning
+request, not a follow-up operator sequence. The request includes only the
+project identifier and canonical Discord channel ID:
 
-```sh
-ncl groups project create \
-  --project-id agent-monitoring-ui \
-  --parent-group-id <requirements-group-id> \
-  --platform-id discord:<guild-id>:<project-channel-id>
+```json
+{
+  "template_id": "requirements-parent",
+  "display_name": "Requirements",
+  "project_bootstrap": {
+    "project_id": "agent-monitoring-ui",
+    "platform_id": "discord:<guild-id>:<project-channel-id>"
+  }
+}
 ```
 
-Then issue one root grant per action that Requirements should be allowed to
-attenuate. Each grant must use the same project resource and exact channel
-constraints, for example:
-
-```sh
-ncl groups capability grant-root \
-  --id <requirements-group-id> \
-  --resource-type project \
-  --resource-id agent-monitoring-ui \
-  --action create-child \
-  --channel-type discord \
-  --platform-id discord:<guild-id>:<project-channel-id>
-```
-
-Repeat for `dispatch-child`, `wire-descendant`, `remove-descendant`,
-`list-agents`, `get-status`, and `report-project-channel` as appropriate.
-Granting an action to Requirements does not grant it to any child: the action
-appears in a child only if Requirements explicitly requests it during that
-child’s host-verified creation.
+On approval the host atomically creates the project, gives Requirements the
+sole ordinary-message route, records the hierarchy, and derives only the
+template-bounded child-management authority. The legacy owner-only CLI remains
+for existing projects but is not part of new-project activation.
 
 ## Deterministic denials
 

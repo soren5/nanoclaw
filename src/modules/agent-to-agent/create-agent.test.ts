@@ -42,6 +42,7 @@ vi.mock('../approvals/index.js', () => ({
   registerApprovalHandler: (action: string, handler: (ctx: Record<string, unknown>) => Promise<void>) => {
     approvalHandlers.set(action, handler);
   },
+  registerApprovalResolvedHandler: vi.fn(),
 }));
 vi.mock('../../db/container-configs.js', () => ({
   getContainerConfig: (...a: unknown[]) => mockGetContainerConfig(...a),
@@ -131,105 +132,18 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('create_agent — guard-based authorization (wrapped delivery action)', () => {
-  it('global scope: creates directly, no approval requested', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
-
+describe('create_agent — retired raw creation path', () => {
+  it.each(['global', 'group', 'disabled'])('denies direct creation for %s scope', async (cli_scope) => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope });
     await runCreateAgent({ name: 'Scout', instructions: 'help' });
-
     expect(mockRequestApproval).not.toHaveBeenCalled();
-    expect(mockCreateAgentGroup).toHaveBeenCalledTimes(1);
-    expect(mockInitGroupFilesystem).toHaveBeenCalledTimes(1);
-  });
-
-  it('child inherits the creator provider (codex parent → codex child)', async () => {
-    // A subagent must run on the same authenticated runtime as its creator —
-    // on a codex-only install a claude default would 401. The provider is
-    // passed to initGroupFilesystem, which stamps the child's config row.
-    // Red-on-delete: dropping the inheritance lets the child fall through to the
-    // instance default instead of codex.
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'global', provider: 'codex' });
-
-    await runCreateAgent({ name: 'Scout', instructions: 'help' });
-
-    expect(mockInitGroupFilesystem).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ provider: 'codex' }),
-    );
-  });
-
-  it('claude creator pins the child to claude, not the instance default', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' }); // parent has no explicit provider
-
-    await runCreateAgent({ name: 'Scout', instructions: 'help' });
-
-    // The child inherits the parent's EFFECTIVE provider (claude), passed
-    // explicitly so it never falls through to a non-claude instance default.
-    expect(mockInitGroupFilesystem).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ provider: 'claude' }),
-    );
-  });
-
-  it('group scope (default): requires approval, does NOT create directly', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-
-    await runCreateAgent({ name: 'Scout', instructions: 'help' });
-
-    expect(mockRequestApproval).toHaveBeenCalledTimes(1);
-    expect(mockRequestApproval.mock.calls[0][0]).toMatchObject({ action: 'create_agent' });
     expect(mockCreateAgentGroup).not.toHaveBeenCalled();
     expect(mockInitGroupFilesystem).not.toHaveBeenCalled();
   });
 
-  it('missing config: fails closed to approval (no direct create)', async () => {
-    mockGetContainerConfig.mockReturnValue(undefined);
-
-    await runCreateAgent({ name: 'Scout' });
-
-    expect(mockRequestApproval).toHaveBeenCalledTimes(1);
-    expect(mockCreateAgentGroup).not.toHaveBeenCalled();
-  });
-
-  it('disabled/other scope: requires approval', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'disabled' });
-
-    await runCreateAgent({ name: 'Scout' });
-
-    expect(mockRequestApproval).toHaveBeenCalledTimes(1);
-    expect(mockCreateAgentGroup).not.toHaveBeenCalled();
-  });
-
-  it('empty name: neither creates nor requests approval', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
-
-    await runCreateAgent({ name: '' });
-
-    expect(mockRequestApproval).not.toHaveBeenCalled();
-    expect(mockCreateAgentGroup).not.toHaveBeenCalled();
-  });
-});
-
-describe('create_agent — approved replay (grant-carrying re-entry)', () => {
-  it('valid grant executes exactly once — decide hold is satisfied, create runs', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
+  it('does not let even a valid old approval replay bypass the provisioning contract', async () => {
     const payload = { name: 'Scout', instructions: 'help' };
     const approval = liveGrant('appr-ca-1', payload);
-
-    const continuation = approvalHandlers.get('create_agent');
-    expect(continuation).toBeDefined();
-    await continuation!({ session: SESSION, payload, approval, userId: 'telegram:admin', notify: vi.fn() });
-
-    expect(mockCreateAgentGroup).toHaveBeenCalledTimes(1);
-    expect(mockRequestApproval).not.toHaveBeenCalled(); // no second card
-  });
-
-  it('dead grant (row already resolved) refuses the replay', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-    const payload = { name: 'Scout', instructions: 'help' };
-    const approval = liveGrant('appr-ca-2', payload);
-    liveApprovals.delete('appr-ca-2'); // resolution consumed the row
-
     await approvalHandlers.get('create_agent')!({
       session: SESSION,
       payload,
@@ -237,23 +151,6 @@ describe('create_agent — approved replay (grant-carrying re-entry)', () => {
       userId: 'telegram:admin',
       notify: vi.fn(),
     });
-
-    expect(mockCreateAgentGroup).not.toHaveBeenCalled();
-    expect(mockRequestApproval).not.toHaveBeenCalled(); // refused, not re-held
-  });
-
-  it('mismatched grant (approved for a different name) refuses the replay', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-    const approval = liveGrant('appr-ca-3', { name: 'OtherAgent' });
-
-    await approvalHandlers.get('create_agent')!({
-      session: SESSION,
-      payload: { name: 'Scout' },
-      approval,
-      userId: 'telegram:admin',
-      notify: vi.fn(),
-    });
-
     expect(mockCreateAgentGroup).not.toHaveBeenCalled();
     expect(mockRequestApproval).not.toHaveBeenCalled();
   });

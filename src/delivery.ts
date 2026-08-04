@@ -295,6 +295,8 @@ async function deliverMessage(
     if (!hasTable(getDb(), 'agent_destinations')) {
       throw new Error(`agent-to-agent module not installed — cannot route message ${msg.id}`);
     }
+    const { observeProvisionedSmokeResponse } = await import('./modules/agent-to-agent/provisioning.js');
+    if (observeProvisionedSmokeResponse(session.agent_group_id, msg.platform_id, msg.content)) return;
     const { routeAgentMessage } = await import('./modules/agent-to-agent/agent-route.js');
     await routeAgentMessage(msg, session);
     return;

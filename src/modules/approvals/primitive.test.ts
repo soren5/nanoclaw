@@ -147,4 +147,23 @@ describe('requestApproval delivery failure', () => {
     expect(getPendingApprovalsByAction('test_action')).toHaveLength(1);
     expect(vi.mocked(writeSessionMessage)).not.toHaveBeenCalled();
   });
+
+  it('persists a caller-supplied host deadline for a bounded approval', async () => {
+    const deadline = '2030-01-01T00:00:00.000Z';
+    setDeliveryAdapter({
+      async deliver() {
+        return 'pm-1';
+      },
+    });
+    await requestApproval({
+      session,
+      agentName: 'Agent',
+      action: 'deadline_action',
+      payload: { key: 'value' },
+      title: 'Deadline',
+      question: 'Approve before expiry?',
+      expiresAt: deadline,
+    });
+    expect(getPendingApprovalsByAction('deadline_action')).toMatchObject([{ expires_at: deadline, status: 'pending' }]);
+  });
 });

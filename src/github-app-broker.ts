@@ -149,6 +149,41 @@ export async function createPullRequest(
   return { number: created.number, url: created.html_url };
 }
 
+/**
+ * Merges one reviewed pull request. The caller needs an explicit pr-merge
+ * grant, and the PR head must remain inside that grant's delegated branch
+ * namespace. GitHub's branch protection/ruleset checks remain authoritative.
+ */
+export async function mergePullRequest(
+  subjectAgentGroupId: string,
+  repository: string,
+  pullNumber: number,
+): Promise<{ merged: boolean; sha: string | null }> {
+  if (!Number.isInteger(pullNumber) || pullNumber <= 0) throw new Error('Pull-request number is invalid.');
+  const grant = findEffectiveGrant(subjectAgentGroupId, {
+    resourceType: 'repository',
+    resourceId: repository,
+    action: 'pr-merge',
+  });
+  const prefix = grant && (JSON.parse(grant.constraints_json) as { branch_prefix?: unknown }).branch_prefix;
+  if (!grant || typeof prefix !== 'string') throw new Error('Capability denied: pull-request merge is not granted.');
+  const [owner, name] = parseRepository(repository);
+  const pull = await github(`/repos/${owner}/${name}/pulls/${pullNumber}`);
+  if (!pull.ok) throw new Error(`GitHub pull-request read failed (${pull.status}).`);
+  const details = (await pull.json()) as { state?: string; merged?: boolean; head?: { ref?: string } };
+  if (details.state !== 'open' || details.merged || !details.head?.ref?.startsWith(prefix))
+    throw new Error('Pull request is not an open delegated descendant branch.');
+  const merged = await github(`/repos/${owner}/${name}/pulls/${pullNumber}/merge`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ merge_method: 'squash' }),
+  });
+  if (!merged.ok) throw new Error(`GitHub pull-request merge failed (${merged.status}).`);
+  const result = (await merged.json()) as { merged?: boolean; sha?: string };
+  if (!result.merged) throw new Error('GitHub did not merge the pull request.');
+  return { merged: true, sha: result.sha ?? null };
+}
+
 /** Writes one bounded source file to a granted feature branch; no git credential reaches the caller. */
 export async function writeRepositoryFile(
   subjectAgentGroupId: string,

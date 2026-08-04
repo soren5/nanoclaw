@@ -626,7 +626,24 @@ function unwireAgentChannel(session: Session, content: Record<string, unknown>):
 
 export async function handleFactoryAction(content: Record<string, unknown>, session: Session): Promise<void> {
   const operation = typeof content.action === 'string' ? content.action : 'factory.unknown';
-  if (!isCopilot(session)) return deny(session, operation, content, 'Factory is restricted to the Copilot group.');
+  // Generic descendants use the same familiar Factory read names, but their
+  // visibility is derived from the live provisioning tree. Copilot's legacy
+  // enrolled singleton inventory remains unchanged below.
+  if (!isCopilot(session)) {
+    const { getProvisionedAgentSummary, listProvisionedChildren } = await import('./provisioning.js');
+    if (operation === 'factory.list_agents') {
+      const response = listProvisionedChildren(session);
+      audit(session.agent_group_id, null, operation, response.ok === true ? 'allowed' : 'denied', content);
+      return result(session, { operation, ...response });
+    }
+    if (operation === 'factory.get_agent') {
+      const id = typeof content.agent_group_id === 'string' ? content.agent_group_id : '';
+      const response = await getProvisionedAgentSummary(session, id);
+      audit(session.agent_group_id, id || null, operation, response.ok === true ? 'allowed' : 'denied', content);
+      return result(session, { operation, ...response });
+    }
+    return deny(session, operation, content, 'Factory operation is not authorized for this generic parent.');
+  }
   if (!hasTable(getDb(), 'factory_managed_agents'))
     return deny(session, operation, content, 'Factory storage is not installed.');
   if (operation === 'factory.list_agents') {
@@ -654,7 +671,13 @@ export async function handleFactoryAction(content: Record<string, unknown>, sess
       instructions_revision: row.instruction_revision,
     });
   }
-  if (operation === 'factory.create_local_agent') return createChild(session, content);
+  if (operation === 'factory.create_local_agent')
+    return deny(
+      session,
+      operation,
+      content,
+      'Legacy direct creation is disabled; use factory_request_agent_provision.',
+    );
   if (operation === 'factory.update_instructions') return updateInstructions(session, content);
   if (operation === 'factory.request_capability_change') return requestCapability(session, content);
   if (operation === 'factory.wire_agent_channel') return wireAgentChannel(session, content);
