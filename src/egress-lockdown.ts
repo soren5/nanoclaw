@@ -153,6 +153,16 @@ export function ensureLocalModelBridge(): void {
 }
 
 /**
+ * Exercise the fixed bridge from an ephemeral container on the same internal
+ * network as an agent. This is intentionally a host operation: neither the
+ * endpoint nor the probe command is exposed in an agent contract.
+ */
+export function verifyLocalModelBridge(model: string): boolean {
+  const script = String.raw`const base='http://${LOCAL_MODEL_BRIDGE_ALIAS}:1234/v1';const model=${JSON.stringify(model)};const ac=new AbortController();setTimeout(()=>ac.abort(),5000);(async()=>{const m=await fetch(base+'/models',{signal:ac.signal});const j=await m.json();if(!m.ok||!Array.isArray(j.data)||!j.data.some(x=>x&&x.id===model))throw Error('inventory');const r=await fetch(base+'/chat/completions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model,messages:[{role:'user',content:'Reply exactly OK.'}],max_tokens:4,stream:false}),signal:ac.signal});const b=await r.json();if(!r.ok||!Array.isArray(b.choices)||b.choices.length===0)throw Error('completion')})().then(()=>process.exit(0)).catch(()=>process.exit(1));`;
+  return dockerOk(['run', '--rm', '--network', EGRESS_NETWORK, '--entrypoint', 'node', CONTAINER_IMAGE, '-e', script]);
+}
+
+/**
  * Ensure the egress network exists with the OneCLI gateway attached (aliased
  * host.docker.internal). Idempotent + self-healing. Returns false when lockdown
  * is disabled (caller uses the host gateway), true when it's active. Throws

@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { verifyLocalModelBridge } from '../../egress-lockdown.js';
 import { probeLocalModel } from './local-model-health.js';
+
+vi.mock('../../egress-lockdown.js', () => ({ verifyLocalModelBridge: vi.fn(() => true) }));
 
 const originalFetch = globalThis.fetch;
 const model = 'google/gemma-4-12b-qat';
@@ -11,6 +14,7 @@ function json(body: unknown, status = 200): Response {
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  vi.mocked(verifyLocalModelBridge).mockReturnValue(true);
 });
 
 describe('probeLocalModel', () => {
@@ -46,5 +50,14 @@ describe('probeLocalModel', () => {
       .mockResolvedValueOnce(json({ data: [{ id: model }] }))
       .mockResolvedValueOnce(json({ choices: [] }));
     await expect(probeLocalModel(model)).resolves.toEqual({ ok: false, category: 'completion' });
+  });
+
+  it('fails closed when the isolated container route cannot reach the fixed bridge', async () => {
+    vi.mocked(verifyLocalModelBridge).mockReturnValue(false);
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(json({ data: [{ id: model }] }))
+      .mockResolvedValueOnce(json({ choices: [{ message: { content: 'OK' } }] }));
+    await expect(probeLocalModel(model)).resolves.toEqual({ ok: false, category: 'container_route' });
   });
 });

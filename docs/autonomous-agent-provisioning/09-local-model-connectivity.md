@@ -15,7 +15,9 @@ bounded `/chat/completions` for the checked-in model allowlist; it has no
 credentials, mounts, or configurable upstream.
 
 A host health probe validates reachability, `/models`, and one bounded
-completion before a local-model child becomes ready. Local-model children run
+completion. A second bounded probe runs from an ephemeral container on the
+same internal network and reaches only `local-model.bridge`; both must succeed
+before a local-model child becomes ready. Local-model children run
 on an internal network and cannot directly reach the host or another endpoint.
 
 The host stores only endpoint profile ID, reachable boolean, approved-model

@@ -1,8 +1,11 @@
 /** Fixed, host-owned LM Studio health probe. No endpoint is agent-configurable. */
+import { verifyLocalModelBridge } from '../../egress-lockdown.js';
 const HOST_BASE_URL = 'http://127.0.0.1:1234/v1';
 const APPROVED_MODELS = new Set(['google/gemma-4-12b-qat', 'qwen/qwen3.6-27b']);
 
-export type LocalModelHealth = { ok: true } | { ok: false; category: 'endpoint' | 'inventory' | 'completion' };
+export type LocalModelHealth =
+  | { ok: true }
+  | { ok: false; category: 'endpoint' | 'inventory' | 'completion' | 'container_route' };
 
 async function boundedFetch(path: string, init?: RequestInit): Promise<Response> {
   const controller = new AbortController();
@@ -49,9 +52,8 @@ export async function probeLocalModel(model: string): Promise<LocalModelHealth> 
   if (!completion.ok) return { ok: false, category: 'completion' };
   try {
     const body = (await completion.json()) as { choices?: unknown[] };
-    return Array.isArray(body.choices) && body.choices.length > 0
-      ? { ok: true }
-      : { ok: false, category: 'completion' };
+    if (!Array.isArray(body.choices) || body.choices.length === 0) return { ok: false, category: 'completion' };
+    return verifyLocalModelBridge(model) ? { ok: true } : { ok: false, category: 'container_route' };
   } catch {
     return { ok: false, category: 'completion' };
   }
