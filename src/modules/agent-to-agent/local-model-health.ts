@@ -1,5 +1,5 @@
 /** Fixed, host-owned LM Studio health probe. No endpoint is agent-configurable. */
-import { verifyLocalModelBridge } from '../../egress-lockdown.js';
+import { ensureLocalModelBridge, verifyLocalModelBridge } from '../../egress-lockdown.js';
 const HOST_BASE_URL = 'http://127.0.0.1:1234/v1';
 const APPROVED_MODELS = new Set(['google/gemma-4-12b-qat', 'qwen/qwen3.6-27b']);
 
@@ -53,6 +53,14 @@ export async function probeLocalModel(model: string): Promise<LocalModelHealth> 
   try {
     const body = (await completion.json()) as { choices?: unknown[] };
     if (!Array.isArray(body.choices) || body.choices.length === 0) return { ok: false, category: 'completion' };
+    // A first local-model provision may be the first code path that needs the
+    // fixed sidecar. Create/validate that host-owned route before probing it;
+    // the agent itself never receives a way to create or configure the bridge.
+    try {
+      ensureLocalModelBridge();
+    } catch {
+      return { ok: false, category: 'container_route' };
+    }
     return verifyLocalModelBridge(model) ? { ok: true } : { ok: false, category: 'container_route' };
   } catch {
     return { ok: false, category: 'completion' };

@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { verifyLocalModelBridge } from '../../egress-lockdown.js';
+import { ensureLocalModelBridge, verifyLocalModelBridge } from '../../egress-lockdown.js';
 import { probeLocalModel } from './local-model-health.js';
 
-vi.mock('../../egress-lockdown.js', () => ({ verifyLocalModelBridge: vi.fn(() => true) }));
+vi.mock('../../egress-lockdown.js', () => ({
+  ensureLocalModelBridge: vi.fn(),
+  verifyLocalModelBridge: vi.fn(() => true),
+}));
 
 const originalFetch = globalThis.fetch;
 const model = 'google/gemma-4-12b-qat';
@@ -14,6 +17,8 @@ function json(body: unknown, status = 200): Response {
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  vi.mocked(ensureLocalModelBridge).mockReset();
+  vi.mocked(verifyLocalModelBridge).mockReset();
   vi.mocked(verifyLocalModelBridge).mockReturnValue(true);
 });
 
@@ -26,6 +31,7 @@ describe('probeLocalModel', () => {
     globalThis.fetch = fetchMock;
 
     await expect(probeLocalModel(model)).resolves.toEqual({ ok: true });
+    expect(ensureLocalModelBridge).toHaveBeenCalledOnce();
     expect(fetchMock).toHaveBeenNthCalledWith(1, 'http://127.0.0.1:1234/v1/models', expect.any(Object));
     expect(fetchMock).toHaveBeenNthCalledWith(
       2,
@@ -59,5 +65,18 @@ describe('probeLocalModel', () => {
       .mockResolvedValueOnce(json({ data: [{ id: model }] }))
       .mockResolvedValueOnce(json({ choices: [{ message: { content: 'OK' } }] }));
     await expect(probeLocalModel(model)).resolves.toEqual({ ok: false, category: 'container_route' });
+  });
+
+  it('fails closed when the host cannot establish the fixed bridge', async () => {
+    vi.mocked(ensureLocalModelBridge).mockImplementation(() => {
+      throw new Error('bridge unavailable');
+    });
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(json({ data: [{ id: model }] }))
+      .mockResolvedValueOnce(json({ choices: [{ message: { content: 'OK' } }] }));
+
+    await expect(probeLocalModel(model)).resolves.toEqual({ ok: false, category: 'container_route' });
+    expect(verifyLocalModelBridge).not.toHaveBeenCalled();
   });
 });
