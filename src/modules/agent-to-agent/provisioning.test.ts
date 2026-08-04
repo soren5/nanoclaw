@@ -53,6 +53,7 @@ import type { AgentGroup, Session } from '../../types.js';
 import { getLiveRelation } from './relations.js';
 import {
   getProvisionedStatus,
+  getProvisionedAgentSummary,
   dispatchProvisionedChild,
   listProvisionedChildren,
   removeProvisionedChild,
@@ -349,6 +350,28 @@ describe('owner-approved autonomous provisioning', () => {
     });
     expect(getLiveRelation(childId)).toBeUndefined();
     expect(await dispatchProvisionedChild(session, childId, 'must not run')).toMatchObject({ ok: false });
+  });
+
+  it('returns a redacted generic Factory summary only for a visible direct child', async () => {
+    await requestAgentProvision(
+      { template_id: 'local-test', display_name: 'Inspectable', requested_actions: ['get-status', 'list-agents'] },
+      session,
+    );
+    const request = getDb().prepare('SELECT * FROM agent_provision_requests').get() as Record<string, string>;
+    await approval()({ session, payload: { request_id: request.request_id }, approval: { approval_id: 'owner' } });
+    const childId = (
+      getDb().prepare('SELECT provisioned_child_group_id FROM agent_provision_requests').get() as Record<string, string>
+    ).provisioned_child_group_id;
+    expect(await getProvisionedAgentSummary(session, childId)).toMatchObject({
+      ok: true,
+      agent_group_id: childId,
+      template_id: 'local-test',
+      parent_agent_group_id: ROOT,
+      routing: { destination_types: ['agent'] },
+    });
+    expect(await getProvisionedAgentSummary({ ...session, agent_group_id: 'ag-outsider' }, childId)).toMatchObject({
+      ok: false,
+    });
   });
 
   it('exposes only redacted status and runs a fixed smoke fixture for an authorized parent', async () => {

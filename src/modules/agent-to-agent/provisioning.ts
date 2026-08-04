@@ -833,6 +833,65 @@ export function listProvisionedChildren(parent: Session): Record<string, unknown
 }
 
 /**
+ * Redacted generic Factory read model. This deliberately derives visibility
+ * from the direct relation and status/list grants rather than legacy Factory
+ * enrollment, agent names, or destinations.
+ */
+export async function getProvisionedAgentSummary(parent: Session, childId: string): Promise<Record<string, unknown>> {
+  const relation = getLiveRelation(childId);
+  if (
+    !relation ||
+    relation.parent_agent_group_id !== parent.agent_group_id ||
+    (!hasChildCapability(parent, childId, 'get-status') && !hasChildCapability(parent, childId, 'list-agents'))
+  )
+    return { ok: false, error: 'Agent is not visible to this parent.' };
+  const contract = provisionedContract(childId);
+  const group = getAgentGroup(childId);
+  if (!contract || !group) return { ok: true, status: 'not_provisioned' };
+  const capabilityRows = getDb()
+    .prepare(
+      "SELECT actions_json FROM capability_grants WHERE subject_agent_group_id=? AND resource_type='factory-relation' AND resource_id=? AND revoked_at IS NULL",
+    )
+    .all(parent.agent_group_id, childId) as Array<{ actions_json: string }>;
+  const management_actions = capabilityRows.flatMap((row) => {
+    try {
+      return JSON.parse(row.actions_json) as string[];
+    } catch {
+      return [];
+    }
+  });
+  const repository = hasTable(getDb(), 'agent_repository_profiles')
+    ? (getDb()
+        .prepare(
+          'SELECT repository_id, allowed_actions_json, merge_policy FROM agent_repository_profiles WHERE agent_group_id=?',
+        )
+        .get(childId) as { repository_id: string; allowed_actions_json: string; merge_policy: string } | undefined)
+    : undefined;
+  const routes = getDb()
+    .prepare('SELECT target_type FROM agent_destinations WHERE agent_group_id=? ORDER BY target_type')
+    .all(childId) as Array<{ target_type: string }>;
+  return {
+    ok: true,
+    agent_group_id: childId,
+    name: group.name,
+    template_id: contract.template_id,
+    template_revision: contract.template_revision,
+    parent_agent_group_id: relation.parent_agent_group_id,
+    project_id: relation.project_id,
+    management_actions: [...new Set(management_actions)].sort(),
+    repository: repository
+      ? {
+          id: repository.repository_id,
+          actions: JSON.parse(repository.allowed_actions_json) as string[],
+          merge_policy: repository.merge_policy,
+        }
+      : null,
+    routing: { destination_types: [...new Set(routes.map((route) => route.target_type))].sort() },
+    status: await getProvisionedStatus(parent, childId),
+  };
+}
+
+/**
  * Removes only the caller's direct provisioned subtree. Durable identities and
  * audit history remain; live relations, derived grants, and contract-created
  * routes are revoked before a future host operation can use them.

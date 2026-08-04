@@ -33,6 +33,11 @@ derived grants and deactivates related routes before the next operation.
 capability summary, repository scope summary, routing status, and lifecycle. It
 never returns grants, credentials, mounts, raw sessions, or logs.
 
+For provisioned trees, `factory_list_agents` and `factory_get_agent` use the
+same names as the singleton Factory API but are resolved from the caller's live
+direct relations and derived `list-agents`/`get-status` grants. They never
+consult Copilot's legacy enrollment table.
+
 ## Goal-mode implementation boundary
 
 Implement this as the single materializer called by an approved provisioning
