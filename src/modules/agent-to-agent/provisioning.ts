@@ -913,7 +913,15 @@ export async function removeProvisionedChild(parent: Session, childId: string): 
   const ids = descendants.map((row) => row.id);
   const placeholders = ids.map(() => '?').join(',');
   const singletonMessagingGroups = getDb()
-    .prepare(`SELECT DISTINCT messaging_group_id FROM messaging_group_agents WHERE agent_group_id IN (${placeholders})`)
+    .prepare(
+      `SELECT DISTINCT mga.messaging_group_id
+       FROM messaging_group_agents mga
+       WHERE mga.agent_group_id IN (${placeholders})
+         AND NOT EXISTS (
+           SELECT 1 FROM projects p
+           WHERE p.messaging_group_id=mga.messaging_group_id AND p.closed_at IS NULL
+         )`,
+    )
     .all(...ids) as Array<{ messaging_group_id: string }>;
   getDb().transaction(() => {
     removeRelationSubtree(parent.agent_group_id, childId);
@@ -936,9 +944,9 @@ export async function removeProvisionedChild(parent: Session, childId: string): 
     getDb()
       .prepare(`DELETE FROM messaging_group_agents WHERE agent_group_id IN (${placeholders})`)
       .run(...ids);
-    // Only a singleton child is ever an ordinary responder created by this
-    // provisioning path. A project report/alias has no messaging-group-agent
-    // row, so shared project channels cannot be removed here.
+    // A requirements parent is also an ordinary responder for its project
+    // channel. Never remove a live project's shared infrastructure when that
+    // parent (or a descendant) is revoked; only true singleton routes qualify.
     for (const group of singletonMessagingGroups) {
       const remaining = getDb()
         .prepare('SELECT COUNT(*) AS n FROM messaging_group_agents WHERE messaging_group_id=?')

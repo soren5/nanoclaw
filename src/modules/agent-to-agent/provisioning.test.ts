@@ -136,6 +136,7 @@ describe('owner-approved autonomous provisioning', () => {
         template_id: 'requirements-parent',
         display_name: 'Requirements',
         repository_id: 'soren5/agent-monitoring-ui',
+        requested_actions: ['remove-child'],
         project_bootstrap: { project_id: 'agent-monitoring-ui', platform_id: 'discord:123456:888888' },
       },
       session,
@@ -165,6 +166,17 @@ describe('owner-approved autonomous provisioning', () => {
     expect(getLiveRelation(childId)).toMatchObject({ project_id: 'agent-monitoring-ui' });
     expect(
       getDb().prepare('SELECT COUNT(*) AS n FROM messaging_group_agents WHERE agent_group_id=?').get(childId),
+    ).toMatchObject({ n: 1 });
+    await expect(removeProvisionedChild(session, childId)).resolves.toMatchObject({ ok: true });
+    // Revoking a Requirements parent must not delete the shared project
+    // channel record. It may later be closed/reassigned only through a
+    // dedicated project lifecycle operation.
+    expect(
+      getDb()
+        .prepare(
+          'SELECT COUNT(*) AS n FROM messaging_groups WHERE id=(SELECT messaging_group_id FROM projects WHERE project_id=?)',
+        )
+        .get('agent-monitoring-ui'),
     ).toMatchObject({ n: 1 });
   });
 
