@@ -568,5 +568,62 @@ registerResource({
         return { removed: { hostPath, containerPath }, note: `Run \`ncl groups restart --id ${id}\` to apply.` };
       },
     },
+    'provider switch': {
+      access: 'approval',
+      hostOnly: true,
+      description:
+        'Switch a group between providers (codex ↔ deepseek) with an agent-written handoff prompt. OPERATOR-ONLY. ' +
+        "The host asks the current provider's agent to write a handoff prompt to its workspace and signal readiness; " +
+        'on readiness the host switches the provider/model and restarts with the handoff as initialization context. ' +
+        'Reversible — run again with the other provider to switch back. Use --id <group-id> --to <deepseek|codex>. ' +
+        'Watch progress with `ncl groups provider status --id <group-id>`.',
+      args: [
+        { name: 'id', type: 'string', required: true, description: 'Agent group id.' },
+        { name: 'to', type: 'string', required: true, enum: ['deepseek', 'codex'], description: 'Target provider.' },
+      ],
+      examples: ['ncl groups provider switch --id <group-id> --to deepseek'],
+      handler: async (args) => {
+        const id = args.id as string;
+        const to = args.to as string;
+        const { startProviderSwitch } = await import('../../modules/agent-to-agent/provider-migration.js');
+        return startProviderSwitch(id, to);
+      },
+      formatHuman: (data: unknown) => {
+        const r = data as { migration_id: string; from_provider: string; to_provider: string; state: string };
+        return (
+          `Migration ${r.migration_id} started (${r.from_provider} → ${r.to_provider}, ${r.state}). ` +
+          `The agent has been asked to write a handoff prompt; it will switch when it signals readiness. ` +
+          `Check status with \`ncl groups provider status\`.`
+        );
+      },
+    },
+    'provider status': {
+      access: 'approval',
+      hostOnly: true,
+      description:
+        'Show the current or latest provider migration state for a group. OPERATOR-ONLY. ' +
+        'Use --id <group-id>. Redacted — never includes raw handoff content.',
+      args: [{ name: 'id', type: 'string', required: true, description: 'Agent group id.' }],
+      examples: ['ncl groups provider status --id <group-id>'],
+      handler: async (args) => {
+        const id = args.id as string;
+        const { getProviderMigrationStatus } = await import('../../modules/agent-to-agent/provider-migration.js');
+        return getProviderMigrationStatus(id);
+      },
+    },
+    'provider abort': {
+      access: 'approval',
+      hostOnly: true,
+      description:
+        'Abort a pending provider migration without switching. The current provider stays. OPERATOR-ONLY. ' +
+        'Use --id <group-id>.',
+      args: [{ name: 'id', type: 'string', required: true, description: 'Agent group id.' }],
+      examples: ['ncl groups provider abort --id <group-id>'],
+      handler: async (args) => {
+        const id = args.id as string;
+        const { abortProviderMigration } = await import('../../modules/agent-to-agent/provider-migration.js');
+        return abortProviderMigration(id);
+      },
+    },
   },
 });

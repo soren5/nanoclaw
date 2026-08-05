@@ -263,6 +263,14 @@ async function deliverMessage(
 
   const content = JSON.parse(msg.content);
 
+  // Provider-migration handoff: when a migration is awaiting the agent's
+  // ready marker, consume it here before any channel delivery — the operator
+  // never sees the marker in chat. Same host-owned seam as the smoke test.
+  if (hasTable(getDb(), 'provider_migrations')) {
+    const { observeProviderHandoff } = await import('./modules/agent-to-agent/provider-migration.js');
+    if (observeProviderHandoff(session.agent_group_id, msg.content)) return;
+  }
+
   // System actions — handle internally (cli_request, etc.)
   if (msg.kind === 'system') {
     await handleSystemAction(content, session, inDb);
