@@ -178,6 +178,13 @@ async function sweep(): Promise<void> {
     log.error('Provisioned smoke-test sweep failed', { err });
   }
 
+  try {
+    const { sweepExpiredProviderMigrations } = await import('./modules/agent-to-agent/provider-migration.js');
+    sweepExpiredProviderMigrations();
+  } catch (err) {
+    log.error('Provider-migration sweep failed', { err });
+  }
+
   setTimeout(sweep, SWEEP_INTERVAL_MS);
 }
 
