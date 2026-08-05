@@ -39,6 +39,7 @@ import type { AgentGroup, MessagingGroup, Session } from '../../types.js';
 
 const DISCORD = /^discord:([1-9][0-9]{4,24}):([1-9][0-9]{4,24})$/;
 const ACTIONS = new Set([
+  'create-child',
   'activate-child',
   'dispatch-child',
   'list-agents',
@@ -175,25 +176,23 @@ function parentCanProvision(parentId: string, requestedActions: string[]): boole
     requestedActions.every((action) => template.capabilityActions.includes(action))
   );
 }
-function requestPayload(
-  content: Record<string, unknown>,
-  session: Session,
-):
-  | {
-      projectId: string | null;
-      projectBootstrapId: string | null;
-      projectBootstrapPlatformId: string | null;
-      templateId: string;
-      displayName: string;
-      normalizedName: string;
-      actions: string[];
-      overlay: string;
-      repositoryId: string | null;
-      channelType: string | null;
-      platformId: string | null;
-      channelMode: string | null;
-    }
-  | undefined {
+type ProvisionPayload = {
+  projectId: string | null;
+  projectBootstrapId: string | null;
+  projectBootstrapPlatformId: string | null;
+  templateId: string;
+  displayName: string;
+  normalizedName: string;
+  actions: string[];
+  overlay: string;
+  repositoryId: string | null;
+  channelType: string | null;
+  platformId: string | null;
+  channelMode: string | null;
+};
+type ProvisionPayloadResult = { payload: ProvisionPayload } | { error: string };
+
+function requestPayload(content: Record<string, unknown>, session: Session): ProvisionPayloadResult {
   if (
     !Object.keys(content).every((key) =>
       [
@@ -210,7 +209,7 @@ function requestPayload(
       ].includes(key),
     )
   )
-    return undefined;
+    return { error: 'Unsupported provisioning field.' };
   const templateId = typeof content.template_id === 'string' ? content.template_id : '';
   const displayName = typeof content.display_name === 'string' ? content.display_name.trim() : '';
   const normalizedName = normalizeName(displayName);
@@ -239,43 +238,51 @@ function requestPayload(
   const template = getAgentTemplate(templateId);
   const legalModes = template?.channelModes ?? [];
   const parentRelation = getLiveRelation(session.agent_group_id);
+  if (!getAgentGroup(session.agent_group_id)) return { error: 'Calling agent is unavailable.' };
+  if (!template) return { error: 'Unknown template_id.' };
+  if (!displayName || displayName.length > MAX_NAME || !normalizedName)
+    return { error: `display_name is required and must be at most ${MAX_NAME} characters.` };
+  if (!validOverlay(overlay))
+    return { error: 'instruction_overlay is invalid or contains a forbidden runtime boundary.' };
+  if (content.requested_actions !== undefined && !Array.isArray(content.requested_actions))
+    return { error: 'requested_actions must be an array.' };
+  if (!actions.every((action) => ACTIONS.has(action)))
+    return { error: 'requested_actions contains an unsupported action.' };
+  if (!parentCanProvision(session.agent_group_id, actions))
+    return { error: "requested_actions exceeds the parent's live template authority." };
+  if (repositoryId !== null && !REPOSITORY_ID.test(repositoryId))
+    return { error: 'repository_id must be owner/repository.' };
+  if (bootstrap !== undefined) {
+    if (!bootstrapObject || !Object.keys(bootstrapObject).every((key) => ['project_id', 'platform_id'].includes(key)))
+      return { error: 'project_bootstrap must contain only project_id and platform_id.' };
+    if (!projectBootstrapId || !/^[a-z0-9][a-z0-9-]{1,62}$/.test(projectBootstrapId))
+      return { error: 'project_bootstrap.project_id must be a lowercase slug.' };
+    if (!bootstrapPlatformId || !DISCORD.test(bootstrapPlatformId))
+      return { error: 'project_bootstrap.platform_id must be a canonical Discord server channel ID.' };
+    if (templateId !== 'requirements-parent')
+      return { error: 'project_bootstrap requires template_id requirements-parent.' };
+    if (parentRelation) return { error: 'project_bootstrap may be requested only by a hierarchy root.' };
+    if (projectId) return { error: 'project_id cannot be combined with project_bootstrap.' };
+    if (channel !== undefined) return { error: 'channel_binding cannot be combined with project_bootstrap.' };
+  }
+  if (templateId === 'requirements-parent' && !projectBootstrapId)
+    return { error: 'requirements-parent requires project_bootstrap.' };
   if (
-    !getAgentGroup(session.agent_group_id) ||
-    !template ||
-    !displayName ||
-    displayName.length > MAX_NAME ||
-    !normalizedName ||
-    !validOverlay(overlay) ||
-    !actions.every((action) => ACTIONS.has(action)) ||
-    !parentCanProvision(session.agent_group_id, actions) ||
-    (repositoryId !== null && !REPOSITORY_ID.test(repositoryId)) ||
-    (bootstrap !== undefined &&
-      (!bootstrapObject ||
-        !Object.keys(bootstrapObject).every((key) => ['project_id', 'platform_id'].includes(key)) ||
-        !projectBootstrapId ||
-        !/^[a-z0-9][a-z0-9-]{1,62}$/.test(projectBootstrapId) ||
-        !bootstrapPlatformId ||
-        !DISCORD.test(bootstrapPlatformId) ||
-        templateId !== 'requirements-parent' ||
-        !!parentRelation ||
-        !!projectId ||
-        channel !== undefined)) ||
-    (templateId === 'requirements-parent' && !projectBootstrapId) ||
-    (content.requested_actions !== undefined && !Array.isArray(content.requested_actions)) ||
-    (channelObject &&
-      !Object.keys(channelObject).every((key) => ['channel_type', 'platform_id', 'mode'].includes(key))) ||
-    (channel !== undefined &&
-      (!channelType ||
-        !platformId ||
-        !DISCORD.test(platformId) ||
-        !channelMode ||
-        !legalModes.includes(channelMode as never)))
+    channelObject &&
+    !Object.keys(channelObject).every((key) => ['channel_type', 'platform_id', 'mode'].includes(key))
   )
-    return undefined;
+    return { error: 'channel_binding contains an unsupported field.' };
+  if (channel !== undefined && (!channelType || !platformId || !DISCORD.test(platformId) || !channelMode))
+    return { error: 'channel_binding must use a canonical Discord server channel ID and mode.' };
+  if (channelMode && !legalModes.includes(channelMode as never))
+    return { error: 'channel_binding mode is not allowed by the template.' };
   const project = projectId ? liveProject(projectId) : undefined;
-  if (projectId && (!project || !parentBelongsToProject(session.agent_group_id, project))) return undefined;
-  if (projectBootstrapId && liveProject(projectBootstrapId)) return undefined;
-  if (projectId && parentRelation?.project_id && parentRelation.project_id !== projectId) return undefined;
+  if (projectId && (!project || !parentBelongsToProject(session.agent_group_id, project)))
+    return { error: "project_id is unavailable or outside the caller's project tree." };
+  if (projectBootstrapId && liveProject(projectBootstrapId))
+    return { error: 'project_bootstrap.project_id is already active.' };
+  if (projectId && parentRelation?.project_id && parentRelation.project_id !== projectId)
+    return { error: "project_id does not match the caller's project relation." };
   if (
     channelMode === 'project-report' || channelMode === 'project-alias'
       ? !project || channelType !== project.channel_type || platformId !== project.platform_id
@@ -283,33 +290,37 @@ function requestPayload(
         ? !channelType || !platformId
         : channelType !== null || platformId !== null || channelMode !== null
   )
-    return undefined;
+    return { error: 'channel_binding does not match the project or template routing policy.' };
   return {
-    projectId,
-    projectBootstrapId,
-    projectBootstrapPlatformId: bootstrapPlatformId,
-    templateId,
-    displayName,
-    normalizedName,
-    actions,
-    overlay,
-    repositoryId,
-    channelType,
-    platformId,
-    channelMode,
+    payload: {
+      projectId,
+      projectBootstrapId,
+      projectBootstrapPlatformId: bootstrapPlatformId,
+      templateId,
+      displayName,
+      normalizedName,
+      actions,
+      overlay,
+      repositoryId,
+      channelType,
+      platformId,
+      channelMode,
+    },
   };
 }
 
 export async function requestAgentProvision(content: Record<string, unknown>, session: Session): Promise<void> {
   if (!hasTable(getDb(), 'agent_provision_requests'))
     return answer(session, { ok: false, error: 'Provisioning storage is not installed.' });
-  const parsed = requestPayload(content, session);
-  if (!parsed || directChildName(session.agent_group_id, parsed?.normalizedName ?? '')) {
+  const validation = requestPayload(content, session);
+  if (!('payload' in validation)) {
     audit(null, session.agent_group_id, 'provision.request', 'denied', content);
-    return answer(session, {
-      ok: false,
-      error: 'Provision request is invalid, broadened, or duplicates an active child name.',
-    });
+    return answer(session, { ok: false, error: validation.error });
+  }
+  const parsed = validation.payload;
+  if (directChildName(session.agent_group_id, parsed.normalizedName)) {
+    audit(null, session.agent_group_id, 'provision.request', 'denied', content);
+    return answer(session, { ok: false, error: 'display_name duplicates an active direct child.' });
   }
   const requestId = `prov-${crypto.randomUUID()}`;
   const template = getAgentTemplate(parsed.templateId)!;

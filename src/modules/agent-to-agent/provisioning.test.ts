@@ -136,7 +136,15 @@ describe('owner-approved autonomous provisioning', () => {
         template_id: 'requirements-parent',
         display_name: 'Requirements',
         repository_id: 'soren5/agent-monitoring-ui',
-        requested_actions: ['remove-child'],
+        requested_actions: [
+          'create-child',
+          'activate-child',
+          'dispatch-child',
+          'list-agents',
+          'get-status',
+          'run-smoke-test',
+          'remove-child',
+        ],
         project_bootstrap: { project_id: 'agent-monitoring-ui', platform_id: 'discord:123456:888888' },
       },
       session,
@@ -165,6 +173,13 @@ describe('owner-approved autonomous provisioning', () => {
     });
     expect(getLiveRelation(childId)).toMatchObject({ project_id: 'agent-monitoring-ui' });
     expect(
+      getDb()
+        .prepare(
+          "SELECT COUNT(*) AS n FROM capability_grants WHERE subject_agent_group_id=? AND resource_id=? AND actions_json LIKE '%create-child%' AND revoked_at IS NULL",
+        )
+        .get(ROOT, childId),
+    ).toMatchObject({ n: 1 });
+    expect(
       getDb().prepare('SELECT COUNT(*) AS n FROM messaging_group_agents WHERE agent_group_id=?').get(childId),
     ).toMatchObject({ n: 1 });
     await expect(removeProvisionedChild(session, childId)).resolves.toMatchObject({ ok: true });
@@ -184,6 +199,23 @@ describe('owner-approved autonomous provisioning', () => {
     await requestAgentProvision({ template_id: 'requirements-parent', display_name: 'Requirements' }, session);
     expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_provision_requests').get()).toMatchObject({ n: 0 });
     expect(requestApproval).not.toHaveBeenCalled();
+  });
+
+  it('reports the exact rejected provisioning field without persisting a request', async () => {
+    await requestAgentProvision(
+      {
+        template_id: 'requirements-parent',
+        display_name: 'Requirements',
+        requested_actions: ['not-an-action'],
+        project_bootstrap: { project_id: 'agent-monitoring-ui', platform_id: 'discord:123456:888888' },
+      },
+      session,
+    );
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_provision_requests').get()).toMatchObject({ n: 0 });
+    expect(notifications).toHaveBeenLastCalledWith(
+      session,
+      expect.stringContaining('requested_actions contains an unsupported action.'),
+    );
   });
 
   it('does not create a usable child when materialization fails', async () => {
