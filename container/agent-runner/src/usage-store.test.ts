@@ -89,7 +89,9 @@ describe('shared usage store', () => {
 
     const lines = formatRemainingUsage(cwd);
     expect(lines.join('\n')).toContain('Codex weekly limit remaining: 62%');
-    expect(lines.join('\n')).toContain('DeepSeek balance remaining: USD 12.40; 123,456 tokens used');
+    expect(lines.join('\n')).toContain('DeepSeek balance remaining: USD 12.40');
+    // $12.40 at $0.28/M output ≈ 44,285,714 tokens remaining.
+    expect(lines.join('\n')).toContain('44,285,714 tokens remaining');
   });
 
   it('renders unavailable for a stale or missing row without blocking', () => {

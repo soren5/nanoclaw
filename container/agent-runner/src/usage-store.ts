@@ -16,6 +16,18 @@ import path from 'path';
 
 export const USAGE_STORE_FILENAME = 'usage-store.json';
 
+/**
+ * Conservative per-token price used to estimate "tokens remaining" from the
+ * DeepSeek currency balance. Uses the MOST expensive rate (output tokens,
+ * deepseek-v4-flash: $0.28 / 1M per api-docs.deepseek.com/quick_start/pricing)
+ * so the estimate never overstates what the balance can buy. Input is cheaper
+ * ($0.14/M cache-miss, $0.0028/M cache-hit); reasoning agents skew output-heavy,
+ * so output pricing is the honest worst case. Revisit if pricing changes (a
+ * peak/off-peak 2x policy is announced but not yet in effect).
+ */
+const DEEPSEEK_PRICE_PER_TOKEN_USD = 0.28 / 1_000_000;
+
+
 export interface CodexUsageStoreRow {
   weekly_limit_used_percent: number;
   weekly_limit_remaining_percent: number;
@@ -105,11 +117,12 @@ export function formatRemainingUsage(workspaceDir: string): string[] {
 
   const deepseek = store.deepseek;
   if (deepseek && !isStale(deepseek.captured_at) && deepseek.balance) {
-    const tokens =
-      typeof deepseek.cumulative_total_tokens === 'number' && Number.isFinite(deepseek.cumulative_total_tokens)
-        ? `; ${deepseek.cumulative_total_tokens.toLocaleString()} tokens used`
+    const balance = Number(deepseek.balance.total_balance);
+    const estimate =
+      Number.isFinite(balance) && balance >= 0
+        ? ` (~${Math.floor(balance / DEEPSEEK_PRICE_PER_TOKEN_USD).toLocaleString()} tokens remaining)`
         : '';
-    lines.push(`- DeepSeek balance remaining: ${deepseek.balance.currency} ${deepseek.balance.total_balance}${tokens}`);
+    lines.push(`- DeepSeek balance remaining: ${deepseek.balance.currency} ${deepseek.balance.total_balance}${estimate}`);
   } else {
     lines.push('- DeepSeek balance remaining: unavailable');
   }
