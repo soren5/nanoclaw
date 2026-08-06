@@ -137,8 +137,28 @@ export type ProviderEvent =
    */
   | { type: 'file'; path: string }
   /**
+   * Token usage for a completed turn. Optional — providers with an in-band
+   * usage source (e.g. the OpenAI-compatible DeepSeek endpoint) emit one
+   * aggregated event per turn right before their result; others never do.
+   */
+  | { type: 'usage'; usage: ProviderUsage }
+  /**
    * Liveness signal. Providers MUST yield this on every underlying SDK
    * event (tool call, thinking, partial message, anything) so the
    * poll-loop's idle timer stays honest during long tool runs.
    */
   | { type: 'activity' };
+
+/**
+ * Token usage as reported by a provider's own response. `totalTokens` is the
+ * single figure the operator report surfaces (the true cost of solving the
+ * problem). The prompt/completion/reasoning split is captured for internal
+ * audit only — it is persisted, never shown in the Discord report.
+ */
+export interface ProviderUsage {
+  promptTokens: number;
+  completionTokens: number;
+  /** Thinking-mode output tokens (DeepSeek `completion_tokens_details.reasoning_tokens`). */
+  reasoningTokens?: number;
+  totalTokens: number;
+}

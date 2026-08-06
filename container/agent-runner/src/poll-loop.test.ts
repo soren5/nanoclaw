@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import { initTestSessionDb, closeSessionDb, getInboundDb, getOutboundDb } from './db/connection.js';
 import { getPendingMessages, markCompleted } from './db/messages-in.js';
@@ -555,5 +558,80 @@ describe('task-run turn wiring (real processQuery)', () => {
     expect(logs[1]).toContain('[undelivered → local-cli] fire two result');
     expect(logs).not.toContain('first delivery decision handled');
     expect(logs).not.toContain('second delivery decision handled');
+  });
+});
+
+describe('deepseek usage reporting through processQuery', () => {
+  it('emits a Discord usage report when the stream carries a usage event', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'poll-deepseek-usage-'));
+    const { setDeepseekBalanceFetcherForTest, startDeepseekUsageJob } = await import('./deepseek-usage-job.js');
+    setDeepseekBalanceFetcherForTest(async () => ({ currency: 'USD', total_balance: '9.99' }));
+
+    const routing = { platformId: 'chan-1', channelType: 'discord', threadId: null, inReplyTo: 'm1', taskRun: false };
+    const usageJob = startDeepseekUsageJob({ providerName: 'deepseek', cwd: tmpDir, routing });
+
+    async function* events(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'init', continuation: 'sess-deepseek' };
+      yield {
+        type: 'usage',
+        usage: { promptTokens: 100, completionTokens: 567, reasoningTokens: 400, totalTokens: 667 },
+      };
+      yield { type: 'result', text: '<message to="chan-1">all done</message>' };
+    }
+    const query: AgentQuery = {
+      push: () => {},
+      end: () => {},
+      events: events(),
+      abort: () => {},
+    };
+
+    await processQuery(query, routing, ['m1'], 'deepseek', undefined, 'prompt', undefined, {
+      cwd: tmpDir,
+      initialUsageJob: usageJob ? { provider: 'deepseek', job: usageJob } : null,
+    });
+
+    const out = getUndeliveredMessages();
+    const usageReports = out
+      .map((m) => JSON.parse(m.content) as { text?: string })
+      .filter((c) => c.text?.startsWith('DeepSeek usage for'));
+    expect(usageReports).toHaveLength(1);
+    expect(usageReports[0].text).toContain('total tokens: 667');
+    expect(usageReports[0].text).toContain('DeepSeek balance remaining: USD 9.99');
+    expect(usageReports[0].text).toContain('Codex weekly limit remaining: unavailable');
+
+    setDeepseekBalanceFetcherForTest(null);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('emits no usage report for a stream without a usage event', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'poll-deepseek-usage-none-'));
+    async function* events(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'init', continuation: 'sess-deepseek' };
+      yield { type: 'result', text: '<message to="chan-1">plain answer</message>' };
+    }
+    const query: AgentQuery = {
+      push: () => {},
+      end: () => {},
+      events: events(),
+      abort: () => {},
+    };
+
+    await processQuery(
+      query,
+      { platformId: 'chan-1', channelType: 'discord', threadId: null, inReplyTo: 'm1', taskRun: false },
+      ['m1'],
+      'deepseek',
+      undefined,
+      'prompt',
+      undefined,
+      { cwd: tmpDir },
+    );
+
+    const out = getUndeliveredMessages();
+    const usageReports = out
+      .map((m) => JSON.parse(m.content) as { text?: string })
+      .filter((c) => c.text?.startsWith('DeepSeek usage for'));
+    expect(usageReports).toHaveLength(0);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });

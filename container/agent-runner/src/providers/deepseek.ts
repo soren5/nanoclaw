@@ -8,7 +8,15 @@ import '../mcp-tools/interactive.js';
 import '../mcp-tools/agents.js';
 import '../mcp-tools/factory.js';
 import '../mcp-tools/repository.js';
-import type { AgentProvider, AgentQuery, ProviderEvent, ProviderExchange, ProviderOptions, QueryInput } from './types.js';
+import type {
+  AgentProvider,
+  AgentQuery,
+  ProviderEvent,
+  ProviderExchange,
+  ProviderOptions,
+  ProviderUsage,
+  QueryInput,
+} from './types.js';
 
 // DeepSeek's OpenAI-compatible endpoint, injected by the host (see
 // src/providers/deepseek.ts). Fixed and non-secret. Requests ride the OneCLI
@@ -75,7 +83,7 @@ export class DeepSeekProvider implements AgentProvider {
 
   query(input: QueryInput): AgentQuery {
     const model = this.model;
-    const pending: Array<{ text: string }> = [];
+    const pending: Array<{ text: string }> = [{ text: input.prompt }];
     // Memory joins a brand-new context only — a resumed conversation already
     // carries it, exactly like the shared session-hook lifecycle.
     const memory = input.continuation ? undefined : runDeepSeekMemoryHook(this.memorySessionHook, 'startup');
@@ -85,6 +93,10 @@ export class DeepSeekProvider implements AgentProvider {
     const history: ChatMessage[] = systemInstructions
       ? [{ role: 'system', content: systemInstructions }]
       : [];
+    // Per-turn usage accumulator, reset on each query(). Summed across every
+    // chat-completions round of the turn (tool calls included), then emitted
+    // as one aggregated `usage` event right before the result.
+    let turnUsage: ProviderUsage | undefined;
     let waiting: (() => void) | null = null;
     let ended = false;
     let aborted = false;
@@ -128,7 +140,25 @@ export class DeepSeekProvider implements AgentProvider {
               choices?: Array<{
                 message?: { content?: unknown; tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> };
               }>;
+              usage?: {
+                prompt_tokens?: number;
+                completion_tokens?: number;
+                total_tokens?: number;
+                completion_tokens_details?: { reasoning_tokens?: number };
+              };
             };
+            // In-band usage: accumulate across the turn's rounds so one
+            // aggregated event covers the whole turn, tool calls included.
+            const usage = body.usage;
+            if (usage && typeof usage.total_tokens === 'number') {
+              turnUsage = {
+                promptTokens: (turnUsage?.promptTokens ?? 0) + (usage.prompt_tokens ?? 0),
+                completionTokens: (turnUsage?.completionTokens ?? 0) + (usage.completion_tokens ?? 0),
+                reasoningTokens:
+                  (turnUsage?.reasoningTokens ?? 0) + (usage.completion_tokens_details?.reasoning_tokens ?? 0),
+                totalTokens: (turnUsage?.totalTokens ?? 0) + usage.total_tokens,
+              };
+            }
             const message = body.choices?.[0]?.message;
             const calls = message?.tool_calls ?? [];
             if (calls.length > 0) {
@@ -158,7 +188,9 @@ export class DeepSeekProvider implements AgentProvider {
             const text = message?.content;
             if (typeof text !== 'string') throw new Error('DeepSeek response did not contain choices[0].message.content');
             history.push({ role: 'assistant', content: text });
+            if (turnUsage) yield { type: 'usage', usage: turnUsage };
             yield { type: 'result', text };
+            turnUsage = undefined;
           } catch (err) {
             if (aborted) return;
             yield { type: 'error', message: err instanceof Error ? err.message : String(err), retryable: true };
