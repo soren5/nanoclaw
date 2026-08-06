@@ -163,7 +163,7 @@ usage from the shared store. Example (a deepseek query while codex is idle):
 DeepSeek usage for <job>:
 - total tokens: 1,801
 - model: deepseek-v4-flash
-- DeepSeek balance remaining: USD 12.40
+- DeepSeek balance remaining: USD 12.40; 123,456 tokens used
 - Codex weekly limit remaining: 62%
 ```
 

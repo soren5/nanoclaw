@@ -105,7 +105,11 @@ export function formatRemainingUsage(workspaceDir: string): string[] {
 
   const deepseek = store.deepseek;
   if (deepseek && !isStale(deepseek.captured_at) && deepseek.balance) {
-    lines.push(`- DeepSeek balance remaining: ${deepseek.balance.currency} ${deepseek.balance.total_balance}`);
+    const tokens =
+      typeof deepseek.cumulative_total_tokens === 'number' && Number.isFinite(deepseek.cumulative_total_tokens)
+        ? `; ${deepseek.cumulative_total_tokens.toLocaleString()} tokens used`
+        : '';
+    lines.push(`- DeepSeek balance remaining: ${deepseek.balance.currency} ${deepseek.balance.total_balance}${tokens}`);
   } else {
     lines.push('- DeepSeek balance remaining: unavailable');
   }
