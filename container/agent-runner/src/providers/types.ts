@@ -55,6 +55,12 @@ export interface ProviderExchange {
   /** Continuation/thread id in effect for the exchange, if any. */
   continuation?: string;
   status: 'completed' | 'undelivered' | 'error';
+  /**
+   * Thinking-mode output for the exchange (opencode `reasoning` parts).
+   * Optional — persisted to the conversation archive so reasoning is
+   * observable, never shown in channel delivery.
+   */
+  reasoning?: string;
 }
 
 /**

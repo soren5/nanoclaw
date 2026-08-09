@@ -17,7 +17,6 @@ const ALLOWED_MODELS = new Set(['google/gemma-4-12b-qat', 'qwen/qwen3.6-27b']);
 // allowlisted but requires the owner to make sufficient LM Studio resources
 // available before selecting it for an agent.
 const DEFAULT_MODEL = 'google/gemma-4-12b-qat';
-const REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 
 type ChatMessage = { role: 'system' | 'user' | 'assistant' | 'tool'; content: string; tool_call_id?: string; tool_calls?: unknown[] };
 
@@ -73,7 +72,6 @@ export class OpenAiCompatibleProvider implements AgentProvider {
           if (!prompt) continue;
           history.push({ role: 'user', content: prompt });
           controller = new AbortController();
-          const timeout = setTimeout(() => controller?.abort(), REQUEST_TIMEOUT_MS);
           try {
             yield { type: 'activity' };
             const tools = registeredTools().map((entry) => ({ type: 'function', function: { name: entry.tool.name, description: entry.tool.description, parameters: entry.tool.inputSchema } }));
@@ -107,7 +105,6 @@ export class OpenAiCompatibleProvider implements AgentProvider {
             if (aborted) return;
             yield { type: 'error', message: err instanceof Error ? err.message : String(err), retryable: true };
           } finally {
-            clearTimeout(timeout);
             controller = null;
           }
         }

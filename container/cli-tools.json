@@ -16,5 +16,10 @@
   {
     "name": "@openai/codex",
     "version": "0.138.0"
+  },
+  {
+    "name": "opencode-ai",
+    "version": "1.18.13",
+    "onlyBuilt": true
   }
 ]

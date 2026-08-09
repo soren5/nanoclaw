@@ -493,9 +493,20 @@ async function buildContainerArgs(
 
   // Egress lockdown when enabled — throws if it can't be established, aborting
   // the spawn rather than running with open egress. Otherwise the host gateway.
-  const needsLocalModelBridge = _provider === 'openai-compatible';
-  if (ensureEgressNetwork() || needsLocalModelBridge) {
-    if (needsLocalModelBridge) ensureLocalModelBridge();
+  //
+  // The internal egress network is ONLY for reaching the local model bridge
+  // (LM Studio on the host) — it has no outbound internet and no host-gateway
+  // route, by design. Providers/models that need real network egress (deepseek
+  // via the OneCLI gateway) must use the default bridge host-gateway path
+  // instead. opencode uses the egress network only when it drives a LOCAL
+  // model (gemma); opencode + deepseek rides the host gateway like native
+  // deepseek does.
+  const providerIsOpenaiCompat = _provider === 'openai-compatible';
+  const providerIsOpencode = _provider === 'opencode';
+  const harnessUsesLocalModel =
+    providerIsOpenaiCompat || (providerIsOpencode && !(containerConfig.model ?? '').startsWith('deepseek'));
+  if (ensureEgressNetwork() || harnessUsesLocalModel) {
+    if (harnessUsesLocalModel) ensureLocalModelBridge();
     args.push(...egressNetworkArgs());
     log.info('Egress lockdown active', { containerName, network: EGRESS_NETWORK });
   } else {

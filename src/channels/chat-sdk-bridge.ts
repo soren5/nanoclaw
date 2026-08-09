@@ -176,14 +176,28 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
           width: (att as unknown as Record<string, unknown>).width,
           height: (att as unknown as Record<string, unknown>).height,
         };
+        // Chat SDK adapters expose fetchData() to retrieve attachment bytes.
+        // The Discord adapter omits it but provides the CDN `url` — fall back
+        // to fetching that so attached files reach the agent (otherwise the
+        // agent only sees attachment metadata, never the bytes).
+        let buffer: Buffer | null = null;
         if (att.fetchData) {
           try {
-            const buffer = await att.fetchData();
-            entry.data = buffer.toString('base64');
+            buffer = await att.fetchData();
           } catch (err) {
-            log.warn('Failed to download attachment', { type: att.type, err });
+            log.warn('Failed to download attachment via fetchData', { type: att.type, err });
           }
         }
+        if (!buffer && typeof att.url === 'string' && att.url) {
+          try {
+            const res = await fetch(att.url);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            buffer = Buffer.from(await res.arrayBuffer());
+          } catch (err) {
+            log.warn('Failed to download attachment via url', { type: att.type, url: att.url, err });
+          }
+        }
+        if (buffer) entry.data = buffer.toString('base64');
         enriched.push(entry);
       }
       serialized.attachments = enriched;

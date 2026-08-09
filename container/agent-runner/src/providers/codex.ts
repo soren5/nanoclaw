@@ -29,7 +29,6 @@ import {
   writeCodexConfigToml,
 } from './codex-app-server.js';
 
-const TURN_TIMEOUT_MS = 10 * 60 * 1000;
 const SUPPORTED_EFFORTS = new Set<CodexReasoningEffort>(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
 
 export interface CodexRuntimeDeps {
@@ -342,12 +341,6 @@ async function* runOneTurn(
   };
   server.exitHandlers.push(onServerExit);
 
-  const timer = setTimeout(() => {
-    state.error = new Error(`Turn timed out after ${TURN_TIMEOUT_MS}ms`);
-    finishTurn();
-    kick();
-  }, TURN_TIMEOUT_MS);
-
   try {
     if (!hasInit()) {
       markInit();
@@ -398,7 +391,6 @@ async function* runOneTurn(
 
     yield { type: 'result', text: resultText || null };
   } finally {
-    clearTimeout(timer);
     clearActiveTurn();
     setAbortWaker(null);
     const idx = server.notificationHandlers.indexOf(handler);

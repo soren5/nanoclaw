@@ -7,3 +7,4 @@
 import './codex.js';
 import './deepseek.js';
 import './openai-compatible.js';
+import './opencode.js';
