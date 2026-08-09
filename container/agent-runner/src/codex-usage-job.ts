@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline';
 import { writeMessageOut } from './db/messages-out.js';
 import { touchHeartbeat } from './db/connection.js';
 import type { RoutingContext } from './formatter.js';
+import { formatRemainingUsage, updateCodexRow } from './usage-store.js';
 
 const SNAPSHOT_TIMEOUT_MS = 10_000;
 const HOST_USAGE_READER_BRIDGE_TIMEOUT_MS = 30_000;
@@ -98,9 +99,29 @@ export async function finishCodexUsageJob(job: CodexUsageJob | null): Promise<Co
     ...delta,
     calculated_at: new Date().toISOString(),
   });
-  reportUsageDelta(job.routing, delta);
+  writeCodexRemainingToStore(job.cwd, delta);
+  reportUsageDelta(job.routing, delta, job.cwd);
   log(`post usage snapshot stored: ${postPath}`);
   return delta;
+}
+
+/**
+ * Persist this job's weekly rate-limit remaining into the shared usage store so
+ * a deepseek agent can show codex remaining usage without calling the codex
+ * bridge. Best-effort: a store write failure never fails the job.
+ */
+function writeCodexRemainingToStore(cwd: string, delta: CodexUsageDelta): void {
+  try {
+    const usedPercent = delta.current_values?.['snapshot.rateLimits.rateLimits.primary.usedPercent'];
+    if (typeof usedPercent !== 'number' || !Number.isFinite(usedPercent)) return;
+    updateCodexRow(cwd, {
+      weekly_limit_used_percent: usedPercent,
+      weekly_limit_remaining_percent: Math.max(0, 100 - usedPercent),
+      captured_at: new Date().toISOString(),
+    });
+  } catch (err) {
+    log(`codex usage store update failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 export function calculateUsageDelta(
@@ -492,7 +513,7 @@ function buildUnavailableReason(
   return 'Codex app-server usage output had no overlapping numeric fields';
 }
 
-function reportUsageDelta(routing: RoutingContext, delta: CodexUsageDelta): void {
+function reportUsageDelta(routing: RoutingContext, delta: CodexUsageDelta, cwd: string): void {
   if (routing.channelType !== 'discord' || !routing.platformId) {
     log('usage delta not sent to Discord: current routing is not a Discord channel');
     return;
@@ -504,11 +525,11 @@ function reportUsageDelta(routing: RoutingContext, delta: CodexUsageDelta): void
     platform_id: routing.platformId,
     channel_type: routing.channelType,
     thread_id: routing.threadId,
-    content: JSON.stringify({ text: formatUsageDelta(delta) }),
+    content: JSON.stringify({ text: formatUsageDelta(delta, cwd) }),
   });
 }
 
-export function formatUsageDelta(delta: CodexUsageDelta): string {
+export function formatUsageDelta(delta: CodexUsageDelta, cwd: string): string {
   const lines = [`Codex usage for job ${delta.job_id}:`];
   const lifetimeTokensDelta = delta.deltas['summary.lifetimeTokens'];
   const weeklyLimitUsed = delta.current_values?.['snapshot.rateLimits.rateLimits.primary.usedPercent'];
@@ -527,6 +548,9 @@ export function formatUsageDelta(delta: CodexUsageDelta): string {
   }
   lines.push(`- pre: ${delta.pre_path}`);
   lines.push(`- post: ${delta.post_path}`);
+  // Cross-provider display: append the deepseek balance from shared memory so
+  // the codex report also shows deepseek remaining without calling its API.
+  lines.push(...formatRemainingUsage(cwd));
   return lines.join('\n');
 }
 

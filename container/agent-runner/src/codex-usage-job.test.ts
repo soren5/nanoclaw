@@ -12,6 +12,7 @@ import {
   type CodexUsageSnapshot,
 } from './codex-usage-job.js';
 import { closeSessionDb, getOutboundDb, initTestSessionDb } from './db/connection.js';
+import { readUsageStore, updateDeepseekRow } from './usage-store.js';
 
 beforeEach(() => {
   initTestSessionDb();
@@ -182,33 +183,79 @@ rl.on('line', (line) => {
   });
 
   it('formats only the lifetime token delta', () => {
-    const text = formatUsageDelta({
-      job_id: 'job-1',
-      pre_path: '/pre.json',
-      post_path: '/post.json',
-      command: ['nanoclaw-usage-reader'],
-      deltas: {
-        'summary.lifetimeTokens': 125,
-        'dailyUsageBuckets[0].tokens': 25,
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-usage-format-'));
+    const text = formatUsageDelta(
+      {
+        job_id: 'job-1',
+        pre_path: '/pre.json',
+        post_path: '/post.json',
+        command: ['nanoclaw-usage-reader'],
+        deltas: {
+          'summary.lifetimeTokens': 125,
+          'dailyUsageBuckets[0].tokens': 25,
+        },
       },
-    });
+      tmp,
+    );
+    fs.rmSync(tmp, { recursive: true, force: true });
 
     expect(text).toContain('summary.lifetimeTokens: 125');
     expect(text).not.toContain('dailyUsageBuckets');
   });
 
   it('reports an unavailable usage source instead of a false zero', () => {
-    const text = formatUsageDelta({
-      job_id: 'job-1',
-      pre_path: '/pre.json',
-      post_path: '/post.json',
-      command: ['nanoclaw-usage-reader'],
-      deltas: {},
-      unavailable_reason: 'Codex app-server usage output did not contain comparable numeric JSON fields',
-    });
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-usage-unavail-'));
+    const text = formatUsageDelta(
+      {
+        job_id: 'job-1',
+        pre_path: '/pre.json',
+        post_path: '/post.json',
+        command: ['nanoclaw-usage-reader'],
+        deltas: {},
+        unavailable_reason: 'Codex app-server usage output did not contain comparable numeric JSON fields',
+      },
+      tmp,
+    );
+    fs.rmSync(tmp, { recursive: true, force: true });
 
     expect(text).toContain('Usage unavailable: Codex app-server usage output did not contain comparable numeric JSON fields');
     expect(text).toContain('/pre.json');
     expect(text).toContain('/post.json');
+  });
+
+  it('writes weekly remaining into the shared store and appends the deepseek balance line', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-usage-store-'));
+    updateDeepseekRow(tmp, {
+      cumulative_total_tokens: 10,
+      balance: { currency: 'USD', total_balance: '12.40' },
+      captured_at: new Date().toISOString(),
+    });
+    let calls = 0;
+    setCodexUsageCommandRunnerForTest(async () => {
+      calls += 1;
+      return {
+        exit_code: 0,
+        stdout: JSON.stringify({
+          summary: { lifetimeTokens: calls === 1 ? 1000 : 1125 },
+          snapshot: { rateLimits: { rateLimits: { primary: { usedPercent: calls === 1 ? 30 : 38 } } } },
+        }),
+        stderr: '',
+      };
+    });
+
+    const job = await startCodexUsageJob({ providerName: 'codex', cwd: tmp, routing: DISCORD_ROUTING });
+    await finishCodexUsageJob(job);
+
+    const store = readUsageStore(tmp);
+    expect(store.codex?.weekly_limit_remaining_percent).toBe(62);
+
+    const rows = getOutboundDb().prepare("SELECT * FROM messages_out WHERE kind = 'chat'").all() as Array<{
+      content: string;
+    }>;
+    expect(rows).toHaveLength(1);
+    const text = JSON.parse(rows[0].content).text as string;
+    expect(text).toContain('DeepSeek balance remaining: USD 12.40');
+    expect(text).toContain('Codex weekly limit remaining: 62%');
+    fs.rmSync(tmp, { recursive: true, force: true });
   });
 });

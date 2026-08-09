@@ -28,6 +28,23 @@ import { isUploadTraceCommand, uploadTrace } from './upload-trace.js';
 import type { AgentProvider, AgentQuery, ProviderEvent, ProviderExchange } from './providers/types.js';
 import { applyAfterAgentCallHooks, applyBeforeAgentCallHooks, type AgentHooksConfig } from './agent-hooks.js';
 import { finishCodexUsageJob, startCodexUsageJob, type CodexUsageJob } from './codex-usage-job.js';
+import { finishDeepseekUsageJob, startDeepseekUsageJob, type DeepseekUsageJob } from './deepseek-usage-job.js';
+
+/** One user-facing job carries exactly one provider's usage tracking. */
+export type UsageJob = { provider: 'codex'; job: CodexUsageJob } | { provider: 'deepseek'; job: DeepseekUsageJob };
+
+/** Start the usage job for whichever provider is active; null when neither tracks. */
+export async function startUsageJob(args: {
+  providerName: string;
+  cwd: string;
+  routing: RoutingContext;
+}): Promise<UsageJob | null> {
+  const codexJob = await startCodexUsageJob(args);
+  if (codexJob) return { provider: 'codex', job: codexJob };
+  const deepseekJob = startDeepseekUsageJob(args);
+  if (deepseekJob) return { provider: 'deepseek', job: deepseekJob };
+  return null;
+}
 
 const POLL_INTERVAL_MS = 1000;
 const ACTIVE_POLL_INTERVAL_MS = 500;
@@ -289,7 +306,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     // Discord message that woke the agent, so preserve a Discord route from
     // the actual prompt when one is available.
     const usageRouting = findDiscordRouting(keep) ?? routing;
-    const usageJob = await startCodexUsageJob({
+    const usageJob = await startUsageJob({
       providerName: config.providerName,
       cwd: config.cwd,
       routing: usageRouting,
@@ -412,7 +429,7 @@ interface ProcessQueryHookOptions {
   agentGroupId?: string;
   agentName?: string;
   model?: string;
-  initialUsageJob?: CodexUsageJob | null;
+  initialUsageJob?: UsageJob | null;
 }
 
 export async function processQuery(
@@ -437,7 +454,7 @@ export async function processQuery(
   // the same prompt again. Unused (and unmaintained) when the provider
   // doesn't implement `onExchangeComplete`.
   const archivePrompts: string[] = [initialPrompt];
-  const usageJobs: Array<CodexUsageJob | null> = [hookOptions?.initialUsageJob ?? null];
+  const usageJobs: Array<UsageJob | null> = [hookOptions?.initialUsageJob ?? null];
 
   // Concurrent polling: push follow-ups into the active query as they arrive.
   // We do NOT force-end the stream on silence — keeping the query open avoids
@@ -546,7 +563,7 @@ export async function processQuery(
         // Give it its own pre/post snapshot, but retain the Discord route from
         // that message rather than inheriting a task/system route.
         const usageRouting = findDiscordRouting(keep) ?? routing;
-        const usageJob = await startCodexUsageJob({
+        const usageJob = await startUsageJob({
           providerName,
           cwd: hookOptions?.cwd ?? '/workspace/agent',
           routing: usageRouting,
@@ -611,6 +628,19 @@ export async function processQuery(
         // effectively orphaned and the next message started a blank
         // Claude session with no prior context.
         setContinuation(providerName, event.continuation);
+      } else if (event.type === 'usage') {
+        // The usage event precedes its turn's result; accumulate into the
+        // active (front-most) deepseek job so finish reports the turn total.
+        const active = usageJobs[0];
+        if (active?.provider === 'deepseek') {
+          const usage = active.job.usage;
+          usage.promptTokens += event.usage.promptTokens;
+          usage.completionTokens += event.usage.completionTokens;
+          usage.totalTokens += event.usage.totalTokens;
+          if (event.usage.reasoningTokens !== undefined) {
+            usage.reasoningTokens = (usage.reasoningTokens ?? 0) + event.usage.reasoningTokens;
+          }
+        }
       } else if (event.type === 'result') {
         // A result — with or without text — means the turn is done. Mark
         // the initial batch completed now so the host sweep doesn't see
@@ -649,12 +679,12 @@ export async function processQuery(
               continuation: queryContinuation ?? initialContinuation,
               status: 'undelivered',
             });
-            await finishCodexUsageJobSafely(usageJob);
+            await finishUsageJobSafely(usageJob);
             archivePrompts.shift();
             continue;
           }
           if (postHook.status === 'retry') {
-            await finishCodexUsageJobSafely(usageJob);
+            await finishUsageJobSafely(usageJob);
             log(`after_agent_call hook requested retry: ${postHook.reason ?? 'no reason'}`);
             if (postHookRetryCount >= 1) {
               log('after_agent_call retry limit reached; treating response as blocked');
@@ -698,7 +728,7 @@ export async function processQuery(
               continuation: queryContinuation ?? initialContinuation,
               status: 'error',
             });
-            await finishCodexUsageJobSafely(usageJob);
+            await finishUsageJobSafely(usageJob);
             archivePrompts.shift();
           } else {
             const willRetryWrapping = hasUnwrapped && !unwrappedNudged;
@@ -729,11 +759,11 @@ export async function processQuery(
             // A retry result (wrapping or task-block nudge) answers the SAME
             // user prompt — keep it queued so the retry archives against it,
             // not the nudge text.
-            await finishCodexUsageJobSafely(usageJob);
+            await finishUsageJobSafely(usageJob);
             if (!willRetryWrapping && !willRetryTaskBlocks) archivePrompts.shift();
           }
         } else {
-          await finishCodexUsageJobSafely(usageJob);
+          await finishUsageJobSafely(usageJob);
           archivePrompts.shift();
         }
       }
@@ -756,17 +786,22 @@ export async function processQuery(
   return { continuation: queryContinuation };
 }
 
-async function finishOutstandingUsageJobs(usageJobs: Array<CodexUsageJob | null>): Promise<void> {
+async function finishOutstandingUsageJobs(usageJobs: Array<UsageJob | null>): Promise<void> {
   while (usageJobs.length > 0) {
-    await finishCodexUsageJobSafely(usageJobs.shift() ?? null);
+    await finishUsageJobSafely(usageJobs.shift() ?? null);
   }
 }
 
-async function finishCodexUsageJobSafely(usageJob: CodexUsageJob | null): Promise<void> {
+async function finishUsageJobSafely(usageJob: UsageJob | null): Promise<void> {
+  if (!usageJob) return;
   try {
-    await finishCodexUsageJob(usageJob);
+    if (usageJob.provider === 'codex') {
+      await finishCodexUsageJob(usageJob.job);
+    } else {
+      await finishDeepseekUsageJob(usageJob.job);
+    }
   } catch (err) {
-    log(`Codex usage post-job routine failed: ${err instanceof Error ? err.message : String(err)}`);
+    log(`Usage post-job routine failed (${usageJob.provider}): ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -800,6 +835,9 @@ function handleEvent(event: ProviderEvent, _routing: RoutingContext): void {
       break;
     case 'file':
       log(`File event: ${event.path}`);
+      break;
+    case 'usage':
+      log(`Usage: ${event.usage.totalTokens} total tokens (${event.usage.promptTokens} prompt / ${event.usage.completionTokens} completion)`);
       break;
   }
 }
