@@ -27,6 +27,8 @@ export interface ProviderExchangeArchiveOptions {
   status: string;
   timestamp?: Date;
   conversationsDir?: string;
+  /** Thinking-mode output (opencode reasoning) — archived but never delivered. */
+  reasoning?: string;
 }
 
 /**
@@ -68,9 +70,12 @@ export function archiveProviderExchange(options: ProviderExchangeArchiveOptions)
     '',
     `**User**: ${truncate(options.prompt)}`,
     '',
-    `**Assistant**: ${truncate(result)}`,
-    '',
   );
+  const reasoning = options.reasoning?.trim();
+  if (reasoning) {
+    parts.push('**Reasoning**:', '', `\`\`\`\n${truncate(reasoning)}\n\`\`\``, '');
+  }
+  parts.push(`**Assistant**: ${truncate(result)}`, '');
   fs.appendFileSync(filePath, parts.join('\n'));
   return filename;
 }

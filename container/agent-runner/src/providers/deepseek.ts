@@ -18,7 +18,6 @@ const BASE_URL = process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1';
 // `model` is validated against this before any request is made.
 const ALLOWED_MODELS = new Set(['deepseek-v4-flash']);
 const DEFAULT_MODEL = 'deepseek-v4-flash';
-const REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 
 type ChatMessage = { role: 'system' | 'user' | 'assistant' | 'tool'; content: string; tool_call_id?: string; tool_calls?: unknown[] };
 
@@ -110,7 +109,6 @@ export class DeepSeekProvider implements AgentProvider {
           if (!prompt) continue;
           history.push({ role: 'user', content: prompt.text });
           controller = new AbortController();
-          const timeout = setTimeout(() => controller?.abort(), REQUEST_TIMEOUT_MS);
           try {
             yield { type: 'activity' };
             const tools = registeredTools().map((entry) => ({
@@ -163,7 +161,6 @@ export class DeepSeekProvider implements AgentProvider {
             if (aborted) return;
             yield { type: 'error', message: err instanceof Error ? err.message : String(err), retryable: true };
           } finally {
-            clearTimeout(timeout);
             controller = null;
           }
         }

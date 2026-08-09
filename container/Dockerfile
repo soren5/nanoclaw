@@ -118,6 +118,13 @@ RUN CODEX_BIN="$(pnpm bin -g)/codex" && \
     printf '#!/bin/sh\nexec %s "$@"\n' "$CODEX_BIN" > /usr/local/bin/codex && \
     chmod 0755 /usr/local/bin/codex
 
+# `opencode` — the opencode harness CLI (opencode-ai, pinned in cli-tools.json).
+# The runner spawns `opencode serve` headlessly and drives it via the SDK.
+RUN OPENCODE_BIN="$(pnpm bin -g)/opencode" && \
+    test -x "$OPENCODE_BIN" && \
+    printf '#!/bin/sh\nexec %s "$@"\n' "$OPENCODE_BIN" > /usr/local/bin/opencode && \
+    chmod 0755 /usr/local/bin/opencode
+
 # Stable, narrow test surface for the same app-server invocation NanoClaw uses
 # in production. It intentionally accepts no caller-controlled arguments.
 RUN printf '#!/bin/sh\nexec /usr/local/bin/codex --dangerously-bypass-hook-trust app-server --listen stdio://\n' \
