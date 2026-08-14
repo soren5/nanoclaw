@@ -135,9 +135,7 @@ export function startCodexAuthSync(): void {
   // Immediate first check so a token refreshed while the host was down syncs on
   // startup, then a polling fallback (fs.watch is not reliable for atomic
   // renames, which codex uses to write the file).
-  void syncCodexAuthIfNewer().catch((err) =>
-    log.warn('Codex auth sync (startup) failed', { err }),
-  );
+  void syncCodexAuthIfNewer().catch((err) => log.warn('Codex auth sync (startup) failed', { err }));
 
   try {
     watcher = fs.watch(CODEX_AUTH_PATH, () => {
