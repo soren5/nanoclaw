@@ -14,6 +14,7 @@ import { runMigrations } from './db/migrations/index.js';
 import { ensureContainerRuntimeRunning, cleanupOrphans } from './container-runtime.js';
 import { startActiveDeliveryPoll, startSweepDeliveryPoll, setDeliveryAdapter, stopDeliveryPolls } from './delivery.js';
 import { startHostSweep, stopHostSweep } from './host-sweep.js';
+import { startCodexAuthSync, stopCodexAuthSync } from './onecli-codex-sync.js';
 import { routeInbound } from './router.js';
 import { log } from './log.js';
 import { enforceUpgradeTripwire } from './upgrade-state.js';
@@ -156,6 +157,10 @@ async function main(): Promise<void> {
   startHostSweep();
   log.info('Host sweep started');
 
+  // 6b. Sync refreshed host codex auth into the OneCLI vault so the gateway
+  // stops serving expired tokens. Best-effort — the module logs its own failures.
+  startCodexAuthSync();
+
   // 7. Start the `ncl` CLI socket server (data/ncl.sock).
   await startCliServer();
 
@@ -183,6 +188,7 @@ async function shutdown(signal: string): Promise<void> {
   }
   stopDeliveryPolls();
   stopHostSweep();
+  stopCodexAuthSync();
   await stopCliServer();
   await stopUsageReaderBridge().catch((err) => log.error('Usage reader bridge shutdown failed', { err }));
   try {
