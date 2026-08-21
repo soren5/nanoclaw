@@ -44,7 +44,16 @@ export function materializeTemplateSkills(agentGroupId: string, destSkillsDir: s
 
   fs.mkdirSync(destSkillsDir, { recursive: true });
   for (const name of fs.readdirSync(src)) {
-    if (!fs.statSync(path.join(src, name)).isDirectory()) continue;
+    // lstat (not stat) so dangling container-path symlinks (e.g.
+    // agent-browser → /app/skills/agent-browser) are skipped instead of
+    // throwing ENOENT — they're provider-shared links, not template skills.
+    let isDir = false;
+    try {
+      isDir = fs.lstatSync(path.join(src, name)).isDirectory();
+    } catch {
+      continue;
+    }
+    if (!isDir) continue;
     const dest = path.join(destSkillsDir, name);
     fs.rmSync(dest, { recursive: true, force: true });
     fs.cpSync(path.join(src, name), dest, { recursive: true });
